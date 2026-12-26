@@ -3,7 +3,7 @@
     "search"
   ],
   "description": "Focused web search and source reading, with site/date filters and a searchable page reader. Can be selected as the Web search source on compatible Ouroboros releases.",
-  "digest": "fc47fe932914f52c241633baccccd16c060a213be79b30301e05341b0535b7a3",
+  "digest": "e5b00bcc1ef2f122d7d20e564338140075508981421e57f4bceba5a432ee36b3",
   "mark": "",
   "name": "keenable",
   "needs": "",
@@ -16,7 +16,7 @@
   },
   "title": "Source search",
   "type": "extension",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "when_to_use": "Focused fact checks, finding primary sources, documentation lookup, reading a known URL, site/date-filtered retrieval, or supplying sources for Ouroboros's own research. Use live fetch for current pages and a focused extraction question for a section beyond the excerpt. Choose a broader research workflow when the task needs many searches and a synthesized report.",
   "withdrawn": null
 }

@@ -46,8 +46,8 @@ _spec.loader.exec_module(kc)
 _failures: list = []
 
 
-def _transport(text: str):
-    """Minimal in-process MCP server: initialize, notify, then one text blob."""
+def _transport(*texts: str, **result):
+    """Minimal in-process MCP server: initialize, notify, then one result with these text blocks."""
 
     def transport(url, body, headers, timeout):
         payload = json.loads(body.decode())
@@ -62,22 +62,22 @@ def _transport(text: str):
             return 202, {}, ""
         return 200, {}, json.dumps({
             "jsonrpc": "2.0", "id": 2,
-            "result": {"content": [{"type": "text", "text": text}]},
+            "result": {"content": [{"type": "text", "text": text} for text in texts], **result},
         })
 
     return transport
 
 
-def _records(count: int) -> str:
-    return "\n\n---\n\n".join(
-        "Title: %s\nURL: https://example%02d.com/%s\nPublished: 2026-07-25\n"
-        "Acquired: 2026-07-30\nSnippets: %s" % ("T" * 120, i, "p" * 60, "s" * 2000)
+def _records(count: int, title_chars: int = 120, **fields) -> str:
+    return json.dumps({**fields, "results": [
+        {"id": "synthetic", "title": "T" * title_chars, "url": "https://example%02d.com/%s" % (i, "p" * 60),
+         "published_at": "2026-07-25T00:00:00Z", "acquired_at": "2026-07-30T08:00:00Z", "snippet": "s" * 2000}
         for i in range(count)
-    )
+    ]})
 
 
-def _page(chars: int) -> str:
-    return "Title: %s\nURL: https://example.com/x\n\n%s" % ("T" * 200, "c" * chars)
+def _page(chars: int, **fields) -> str:
+    return json.dumps({"title": "T" * 200, "url": "https://example.com/x", "content": "c" * chars, **fields})
 
 
 def _fits(name: str, envelope: dict) -> None:
@@ -128,7 +128,7 @@ _check("dropped_records_are_disclosed", maxed["results_omitted"] > 0, maxed["res
 # 2. Search on a partial parse, where raw vendor text rides on top of the records.
 kc.reset_session_cache()
 partial = kc.search({"query": "q" * 80},
-                    transport=_transport(_records(20) + "\n\n---\n\nOnly: labels here\n"))
+                    transport=_transport(_records(20), "A second block"))
 _fits("search: partial parse carrying raw", partial)
 _check("partial_parse_keeps_raw", bool(partial.get("raw")), partial.get("parse_status"))
 _check("raw_limit_is_the_one_that_applied",
@@ -156,11 +156,11 @@ echo = kc.fetch({"url": long_url}, transport=_transport(_page(40000)))
 _fits("fetch: 5000-char url echoed back", echo)
 _check("oversized_url_echo_is_disclosed", echo.get("url_truncated") is True, echo.get("url"))
 
-# 6. Fetch where the VENDOR's reported headers are the oversized part.
+# 6. Fetch where the VENDOR's reported title and address are the oversized part.
 kc.reset_session_cache()
-vendor_headers = "Title: %s\nURL: https://example.com/%s\n\n%s" % ("T" * 6000, "v" * 6000, "c" * 20000)
-served = kc.fetch({"url": "https://example.com/x"}, transport=_transport(vendor_headers))
-_fits("fetch: 6000-char vendor headers", served)
+vendor_fields = _page(20000, title="T" * 6000, url="https://example.com/" + "v" * 6000)
+served = kc.fetch({"url": "https://example.com/x"}, transport=_transport(vendor_fields))
+_fits("fetch: 6000-char vendor title and url", served)
 _check("oversized_served_echo_is_disclosed",
        served["served"].get("served_url_truncated") is True, served["served"].get("served_url"))
 
@@ -184,34 +184,21 @@ _check("over_ceiling_request_clamped",
 # 9. A FAILURE envelope carrying vendor-controlled text. Losing the disclosure here
 #    is the worst case: error_class is the field that stops an unread page being read
 #    as an absent fact, so it must survive.
-def _tool_error_transport(text: str):
-    def transport(url, body, headers, timeout):
-        payload = json.loads(body.decode())
-        method = payload.get("method")
-        if method == "initialize":
-            return 200, {"mcp-session-id": "verify"}, json.dumps(
-                {"jsonrpc": "2.0", "id": 1, "result": {
-                    "protocolVersion": kc.PROTOCOL_VERSION, "capabilities": {},
-                    "serverInfo": {"name": "envelope-verifier", "version": "1"},
-                }})
-        if method == "notifications/initialized":
-            return 202, {}, ""
-        return 200, {}, json.dumps({
-            "jsonrpc": "2.0", "id": 2,
-            "result": {"isError": True, "content": [{"type": "text", "text": text}]},
-        })
-
-    return transport
-
-
 kc.reset_session_cache()
 failure = kc.fetch({"url": "https://example.com/x"},
-                   transport=_tool_error_transport("E" * 60000))
+                   transport=_transport("E" * 60000, isError=True))
 _fits("fetch: 60000-char vendor error message", failure)
 _check("failure_envelope_keeps_its_typing",
        failure["ok"] is False and failure["error_class"] == "not_read", failure.get("error_class"))
 _check("oversized_error_message_is_disclosed",
        failure.get("message_truncated") is True, failure.get("message_chars_total"))
+kc.reset_session_cache()
+failure = kc.fetch({"url": long_url}, transport=_transport(
+    "Error fetching %s: Synthetic reason (invalid_parameter) Fix: Correct \"urls[0]\"." % long_url, isError=True))
+_fits("fetch: error that repeats a 5000-char url", failure)
+_check("a_repeated_address_leaves_the_reason_and_the_fix",
+       failure["message"].endswith(": Synthetic reason (invalid_parameter) Fix: Correct \"urls[0]\"."),
+       failure["message"][-200:])
 
 # 10. An oversized FILTER value must report its original length, not just be shorter.
 kc.reset_session_cache()
@@ -260,7 +247,7 @@ oversized_search = {
     "filters_requested": {}, "filters_truncated": {}, "filter_observations": {},
     "results": json.loads(json.dumps([
         {"title": "t" * 100, "url": "https://example.com/%d" % i, "published": "",
-         "acquired": "", "snippet": "s" * 1000, "extra": {}}
+         "acquired": "", "snippet": "s" * 1000}
         for i in range(12)
     ])),
     "count": 12, "results_omitted": 0, "parse_status": "records",
@@ -275,6 +262,43 @@ _check("search_trim_reaches_the_budget",
 _check("dropped_records_stay_accounted",
        search_trimmed["count"] + search_trimmed["results_omitted"] == 12,
        (search_trimmed["count"], search_trimmed["results_omitted"]))
+
+# 12. The service's own remarks on top of saturated records and a full page. The quotes
+#     double when serialized, so a bound on characters alone would not be enough.
+_WARNINGS = [{"code": "c" * 5000, "path": "/prompt", "message": '"' * 5000}] * 9
+kc.reset_session_cache()
+warned = kc.search({"query": "q" * 80, "include_raw": True},
+                   transport=_transport(_records(20, 6000, warning='"' * 5000, warnings=_WARNINGS)))
+_fits("search: long titles and warnings", warned)
+_check("search_warnings_are_bounded_and_counted",
+       len(warned["service_warnings"]) == kc.MAX_SERVICE_WARNINGS
+       and len(warned["service_warnings"]) + warned["service_warnings_omitted"] == 10
+       and warned["service_warnings"][0]["message_truncated"] is True and bool(warned["results"]),
+       warned.get("service_warnings_omitted"))
+kc.reset_session_cache()
+warned = kc.fetch({"url": "https://example.com/x", "prompt": "p" * kc.PROMPT_MAX_LENGTH, "live": True},
+                  transport=_transport(_page(40000, title="T" * 6000, stale=True, truncated=True, total_chars=10 ** 9,
+                                             warnings=_WARNINGS)))
+_fits("fetch: long title, warnings, max prompt", warned)
+_check("fetch_disclosures_survive_the_trim",
+       warned["content_truncated_by_skill"] is True and warned["service_warnings_omitted"] == 5
+       and warned["content_incompleteness_indicators"] == ["at_effective_cap", kc.STALE_INDICATOR],
+       warned["content_incompleteness_indicators"])
+
+# 13. A page reply without its text names the fields that came instead, however long.
+kc.reset_session_cache()
+renamed = kc.fetch({"url": "https://example.com/x"},
+                   transport=_transport(json.dumps({"%02d%s" % (i, "f" * 5000): "x" * 5000 for i in range(60)})))
+_fits("fetch: 60 unknown 5000-char field names", renamed)
+_check("a_page_without_text_keeps_its_typing",
+       renamed["error"] == "keenable_protocol_error" and renamed["error_class"] == "not_read"
+       and "00fff" in renamed["message"] and "and 48 more" in renamed["message"], renamed["message"][:200])
+kc.reset_session_cache()
+refused = kc.fetch({"url": "https://example.com/x"},
+                   transport=_transport(_page(40000, status="failed", error={"message": "E " * 20000})))
+_fits("fetch: page text beside a 40000-char error", refused)
+_check("a_page_with_an_error_was_not_read",
+       refused["error"] == "keenable_protocol_error" and "content" not in refused, refused["error"])
 
 # The ARGUMENT CONTRACT. Every bound above governs text we RETAIN; this section
 # governs what is allowed IN. The two are one guarantee: a non-scalar argument used

@@ -1,0 +1,107 @@
+{
+  "search": {
+    "session_id": "ks_synthetic-session",
+    "id": "srh_synthetic-call",
+    "query": "Python release announcement",
+    "mode": "realtime",
+    "results": [
+      {
+        "id": "srh_synthetic-call.1",
+        "title": "Python 3.15.3 and 3.14.11 are out | Python Insider",
+        "url": "https://blog.python.org/2026/12/python-3153-31411",
+        "snippet": "is now available\n### This is the third maintenance release of Python 3.15\nPython",
+        "published_at": "2026-12-08T00:00:00Z",
+        "acquired_at": "2026-12-24T10:52:19Z"
+      },
+      {
+        "id": "srh_synthetic-call.2",
+        "title": "Python 3.16.0 alpha 3 is now available | Python Insider",
+        "url": "https://blog.python.org/2026/12/python-3160-alpha-3-is-now-available",
+        "snippet": "developer preview of Python 3.16**\n## What’s new in Python 3.16?\nPython 3.16.0a3",
+        "published_at": "2026-12-15T00:00:00Z",
+        "acquired_at": "2026-12-15T18:35:21Z"
+      }
+    ]
+  },
+  "search_warning": {
+    "session_id": "ks_synthetic-session",
+    "id": "srh_synthetic-call",
+    "query": "site:docs.python.org",
+    "mode": "pro",
+    "results": [
+      {
+        "id": "srh_synthetic-call.1",
+        "title": "Python 3.15 documentation",
+        "url": "https://docs.python.org",
+        "snippet": "# Python 3.15.3 documentation\nWelcome! This is the official documentation for Py",
+        "acquired_at": "2026-12-24T14:33:24Z"
+      }
+    ],
+    "warning": "The query had no search terms, only site: operators, which cannot be searched on their own. The name of each site in the query was used as the search term instead; add your own terms to search within the site."
+  },
+  "search_empty": {
+    "session_id": "ks_synthetic-session",
+    "id": "srh_synthetic-call",
+    "query": "zxqv 8f3k2 qwpl no such page",
+    "mode": "pro",
+    "results": []
+  },
+  "page": {
+    "session_id": "ks_synthetic-session",
+    "id": "fch_synthetic-call",
+    "url": "https://arxiv.org/abs/1706.03762",
+    "title": "Attention Is All You Need",
+    "content": "# Attention Is All You Need\n\nComputer Science > Computation and Language\n\n[Submitted on 12 Jun 2017 (v1), last revised 2 Aug 2023 (this version, v7)]\n\n**Authors:** Ashish Vaswani, Noam Shazeer",
+    "description": "",
+    "author": "Ashish Vaswani, Noam Shazeer",
+    "published_at": "2017-06-12T00:00:00Z",
+    "truncated": false,
+    "total_chars": 192,
+    "status": "ok"
+  },
+  "page_live_cut": {
+    "session_id": "ks_synthetic-session",
+    "id": "fch_synthetic-call",
+    "url": "https://docs.python.org/3/library/pathlib.html",
+    "title": "pathlib — Object-oriented filesystem paths",
+    "content": "# `pathlib` — Object-oriented filesystem paths\n\nAdded in version 3.4.\n\n**Source code:** [Lib/pathlib/](https://github...",
+    "description": "",
+    "truncated": true,
+    "total_chars": 67224,
+    "status": "ok",
+    "stale": false
+  },
+  "page_prompt_warning": {
+    "session_id": "ks_synthetic-session",
+    "id": "fch_synthetic-call",
+    "url": "https://www.gutenberg.org/cache/epub/2600/pg2600.txt",
+    "content": "The provided text does not contain the ending of the book. It cuts off in the middle of Book Two, Chapter XX.",
+    "description": "",
+    "truncated": false,
+    "total_chars": 109,
+    "warnings": [
+      {
+        "code": "prompt_input_truncated",
+        "path": "/prompt",
+        "message": "The page has 3,293,655 characters. The prompt read only the first 500,000, so the answer covers only that part of the page."
+      }
+    ],
+    "status": "ok"
+  },
+  "error_page_not_found": [
+    "Error fetching https://docs.python.org/3/library/no-such-module-20261226.html: The page does not exist at this URL. Check that the URL is correct. (page_not_found) Fix: The site says the page does not exist. Retrying the same URL returns the same 404: check the URL, or use another search result. Docs: https://docs.keenable.ai/errors#page-not-found Request: 00000000-0000-0000-0000-000000000000",
+    "session_id: ks_synthetic-session (send this as session_id on your next Keenable search or fetch call)"
+  ],
+  "error_invalid_parameter": [
+    "Error fetching not a url: Could not parse the provided URL (invalid_parameter) Fix: Correct the \"urls[0]\" parameter (could not parse the provided URL) and retry. Docs: https://docs.keenable.ai/errors#invalid-parameter Request: 00000000-0000-0000-0000-000000000000",
+    "session_id: ks_synthetic-session (send this as session_id on your next Keenable search or fetch call)"
+  ],
+  "error_replaced_parameter": [
+    "Error: \"live\": has been replaced: send \"max_age_hours\": 0 to read the page live (invalid_parameter) Fix: Correct the \"live\" parameter (has been replaced: send \"max_age_hours\": 0 to read the page live) and retry. Docs: https://docs.keenable.ai/errors#invalid-parameter Request: 00000000-0000-0000-0000-000000000000",
+    "session_id: ks_synthetic-session (send this as session_id on your next Keenable search or fetch call)"
+  ],
+  "error_unknown_parameter": [
+    "Error: Unknown parameter(s): no_such_field. Supported parameters: query, mode, query_time, snippet_max_length, max_results, disable_cards, moderation, safety_mode, objective, acquired_after, acquired_before, published_after, published_before, site, exclude_domains (unknown_parameter) Fix: Remove \"no_such_field\", or rename it to one of the supported parameters. Then retry. Docs: https://docs.keenable.ai/errors#unknown-parameter Request: 00000000-0000-0000-0000-000000000000",
+    "session_id: ks_synthetic-session (send this as session_id on your next Keenable search or fetch call)"
+  ]
+}
