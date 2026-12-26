@@ -269,7 +269,7 @@
     fields.live = live;
     liveLabel.append(
         live,
-        create('span', 'Fetch live, bypassing the indexed copy')
+        create('span', 'Ask for a fresh copy of the page')
     );
     readPanel.append(liveLabel);
     const advanced = create('details');
@@ -455,16 +455,20 @@
     }
     function failure(parent, result, retry) {
         const box = create('div', undefined, 'kb-empty');
+        // The bounded message says which field is wrong or how long to wait.
+        // Failures saved by 0.5.0 also hold the service's session line.
+        const message = (result.message || '')
+            .replace(/^session_id:.*$/gm, '')
+            .trim();
         box.append(
             create(
                 'p',
-                result.ui_guidance || result.message || 'The request failed.',
+                result.ui_guidance || message || 'The request failed.',
                 'kb-copy'
             )
         );
-        // The bounded message says which field is wrong or how long to wait.
-        if (result.ui_guidance && result.message)
-            box.append(create('p', result.message, 'kb-meta kb-source'));
+        if (result.ui_guidance && message)
+            box.append(create('p', message, 'kb-meta kb-source'));
         box.append(button('Retry', retry));
         if (result.ui_state_warning)
             box.append(create('p', result.ui_state_warning, 'kb-meta'));
@@ -785,12 +789,13 @@
         parent.append(content);
         const actions = create('div', undefined, 'kb-actions');
         const copyStatus = status();
-        actions.append(
-            button(answer ? 'Copy answer' : 'Copy text', () =>
-                copyText(content, copyStatus)
-            ),
-            sourceLink(slot.request.url)
-        );
+        if (result.content)
+            actions.append(
+                button(answer ? 'Copy answer' : 'Copy text', () =>
+                    copyText(content, copyStatus)
+                )
+            );
+        actions.append(sourceLink(slot.request.url));
         if (!answer && !slot.request.live) {
             const fetchLive = button('Fetch live', () => {
                 fields.live.checked = true;

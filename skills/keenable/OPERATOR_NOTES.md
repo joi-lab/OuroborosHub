@@ -17,8 +17,11 @@ code before any request. Correcting credentials is an owner action.
 Current vendor limits are documented at
 [Rate limits](https://docs.keenable.ai/rate-limits): public calls share a per-IP
 hourly/per-second pool, authenticated calls use their organization's limits.
-A limit arrives as HTTP 429 or as a tool error; the message carries the wait. The
-skill does not estimate remaining quota or automatically repeat a limited request.
+A limit arrives as HTTP 429 or as a tool error; the message carries the wait. This
+includes the temporary limits inside Keenable (`fetch_rate_limited`,
+`search_rate_limited`, `rate_limited`). A `target_rate_limited` page is limited by its
+own site and stays `keenable_tool_error`. The skill does not estimate remaining
+quota or automatically repeat a limited request.
 Queries, URLs and extraction instructions leave the machine for Keenable.
 
 ## Transport and session state
@@ -81,14 +84,18 @@ invariants are unchanged: missing content is not a negative research finding;
 are different; requested filters and observed metadata are different. Redirects,
 short bodies and low link counts are observations that need interpretation.
 
-Both tools ask for `output_format: json` and read the JSON object in the first text
-block. Only a `results` list or a string `content` is required; unknown fields are
-ignored. A page reply without `content` fails with the names of the fields that
-came, so the next rename shows at once. A tool error is typed by the code in the
-parentheses before the first of `Fix:`, `Retry after:`, `Docs:` and `Request:`.
-Full streaming-event correlation and structuredContent-only replies are not
-implemented. The skill does not send the vendor's unrelated `session_id` grouping
-argument.
+A result counts only in a reply that names JSON-RPC 2.0 and the request's id. Both
+tools ask for `output_format: json` and read the JSON object in the first text block.
+Only a `results` list or a string `content` is required; unknown fields are ignored. A
+page reply without `content` fails with the names of the fields that came, so the next
+rename shows at once. A non-empty `error` beside the result, in it or in its JSON means
+that no page was read and that an empty list is not confirmed. So does, for a page, a
+`status` of `invalid_url`, `no_content` or `failed`, which Keenable documents, or
+`error`; any other status without an error is read as a page. A tool error is typed by
+the code in parentheses right before `Fix:`, `Retry after:`, `Docs:` or `Request:`; the
+first such code counts. Full streaming-event correlation and structuredContent-only
+replies are not implemented. The skill does not send the vendor's unrelated
+`session_id` grouping argument.
 
 ## Source for the built-in web search
 
@@ -128,9 +135,8 @@ the widget stay available as before.
 - **Lost session.** The query is sent once, so a session the server no longer knows
   ends the search as `provider_outcome_unknown`. The next search opens a new
   session, or uses the one another call has opened meanwhile.
-- **Reply.** A result counts only in a reply that names JSON-RPC 2.0 and the
-  request's id. An empty `results` list in a single text block, with no structured
-  content or error beside it, is `empty`. Any other reply without a complete
+- **Reply.** An empty `results` list in a single text block, with no structured
+  content beside it and no error, is `empty`. Any other reply without a complete
   HTTP(S) link is `unparsed`. A tool error is `rate_limited` or, for a site that
   needs a key, `not_configured`; any other one, another reply and any other HTTP
   status are `provider_response_failed`. So is a reply cut off without a declared
@@ -185,9 +191,9 @@ replace only the HTTPS exchange, so the opener, the redirect handler and the
 handling of a reply's status, length and body are the shipped ones.
 
 Widget tests cover route/state ownership, the module contract and, under Node, the
-freshness label and failure text. Visual checks must run the actual host
-frame/bridge with the candidate, in light/dark and narrow cards, including
-Search → Read → Ask → Back, keyboard use, failures and remount.
+freshness label, the failure text and what can be copied. Visual checks must run the
+actual host frame/bridge with the candidate, in light/dark and narrow cards,
+including Search → Read → Ask → Back, keyboard use, failures and remount.
 Test fixtures and evidence belong outside the installed skill payload.
 
 A live keyless search/fetch checks the final client against the provider. A

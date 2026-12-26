@@ -192,6 +192,13 @@ _check("failure_envelope_keeps_its_typing",
        failure["ok"] is False and failure["error_class"] == "not_read", failure.get("error_class"))
 _check("oversized_error_message_is_disclosed",
        failure.get("message_truncated") is True, failure.get("message_chars_total"))
+kc.reset_session_cache()
+failure = kc.fetch({"url": long_url}, transport=_transport(
+    "Error fetching %s: Synthetic reason (invalid_parameter) Fix: Correct \"urls[0]\"." % long_url, isError=True))
+_fits("fetch: error that repeats a 5000-char url", failure)
+_check("a_repeated_address_leaves_the_reason_and_the_fix",
+       failure["message"].endswith(": Synthetic reason (invalid_parameter) Fix: Correct \"urls[0]\"."),
+       failure["message"][-200:])
 
 # 10. An oversized FILTER value must report its original length, not just be shorter.
 kc.reset_session_cache()
@@ -286,6 +293,12 @@ _fits("fetch: 60 unknown 5000-char field names", renamed)
 _check("a_page_without_text_keeps_its_typing",
        renamed["error"] == "keenable_protocol_error" and renamed["error_class"] == "not_read"
        and "00fff" in renamed["message"] and "and 48 more" in renamed["message"], renamed["message"][:200])
+kc.reset_session_cache()
+refused = kc.fetch({"url": "https://example.com/x"},
+                   transport=_transport(_page(40000, status="failed", error={"message": "E " * 20000})))
+_fits("fetch: page text beside a 40000-char error", refused)
+_check("a_page_with_an_error_was_not_read",
+       refused["error"] == "keenable_protocol_error" and "content" not in refused, refused["error"])
 
 # The ARGUMENT CONTRACT. Every bound above governs text we RETAIN; this section
 # governs what is allowed IN. The two are one guarantee: a non-scalar argument used

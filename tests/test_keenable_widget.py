@@ -278,7 +278,7 @@ class KeenableWidgetTests(unittest.TestCase):
         self.assertEqual(list(self.state_dir.iterdir()), [])
 
     def test_routes_keep_the_ordinary_client_call_and_never_the_search_source_transport(self):
-        """Only web_search sends once, follows no redirect and matches the reply's id; the widget keeps recovery."""
+        """Only web_search sends once and follows no redirect; the widget keeps recovery."""
         with patch.object(plugin, "client_search", return_value=copy.deepcopy(SEARCH)) as searched, \
                 patch.object(plugin, "client_fetch", return_value=copy.deepcopy(PAGE)) as fetched, \
                 patch.object(plugin, "direct_transport") as direct:
@@ -457,6 +457,24 @@ class KeenableWidgetTests(unittest.TestCase):
                 self.assertIn(plugin._ERROR_GUIDANCE[error], view["kb-copy"])
                 self.assertEqual(view["kb-meta kb-source"], [words])
 
+    def test_a_failure_saved_by_050_keeps_its_session_line_out_of_the_card(self):
+        words = "Error: urls is required (missing_parameter) Fix: Send urls."
+        session = "session_id: ks_synthetic (send this as session_id on your next Keenable call)"
+        for message in (f"{words}\n{session}", f"{session}\n{words}"):
+            with self.subTest(message=message[:12]):
+                view = shown("page", {**FAILURE, "message": message, "ui_guidance": "Synthetic advice"})
+                self.assertEqual(view["kb-meta kb-source"], [words])
+                [details] = view["kb-raw"]
+                self.assertEqual(json.loads(details)["result"]["message"], message)
+
+    def test_only_returned_text_can_be_copied(self):
+        for slot, copy_label, extra in (("page", "Copy text", {}), ("answer", "Copy answer", {"prompt": "Why?"})):
+            for content, offered in (("Synthetic text", True), ("", False)):
+                with self.subTest(slot=slot, content=content):
+                    view = shown(slot, page_reply(content=content, **extra), **extra)
+                    self.assertEqual(view["kb-document"], [content or "No text returned."])
+                    self.assertEqual(copy_label in view["btn btn-default"], offered)
+
     def test_draft_write_is_atomic_and_failed_replace_preserves_prior_file(self):
         first = {"query": "Saved before failure", "view": "search"}
         second = {"query": "New complete value", "view": "read"}
@@ -521,7 +539,7 @@ class KeenableWidgetTests(unittest.TestCase):
             "content_incompleteness_indicators": ["served_url_differs_from_request"],
         }
         for envelope, call, expected_facts in (
-            (search, self.search, ("parsed", "additional results", "dates")),
+            (search, self.search, ("incomplete", "Details", "additional results", "dates")),
             (page, self.fetch, ("limit", "served URL", "12000")),
         ):
             with self.subTest(kind="search" if call == self.search else "page"):

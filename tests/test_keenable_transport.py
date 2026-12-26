@@ -249,8 +249,7 @@ class KeenableTransportTests(unittest.TestCase):
         cases = [(TimeoutError(), "keenable_timeout"),
                  (urllib.error.URLError("Synthetic offline"), "keenable_transport_error"),
                  (http.client.IncompleteRead(b""), "keenable_transport_error"),
-                 ((200, {}, json.dumps({"result": {"isError": True, "content": [
-                     {"type": "text", "text": "Synthetic extraction failure"}]}})), "keenable_tool_error"),
+                 (tool_reply("Synthetic extraction failure", isError=True), "keenable_tool_error"),
                  ((200, {}, "{}"), "keenable_protocol_error")]
         for failure, expected in cases:
             with self.subTest(expected=expected):
@@ -322,9 +321,10 @@ SERVICE_ERRORS = [(code, error, reason) for codes, error, reason in (
     (("invalid_parameter", "unknown_parameter", "missing_parameter", "invalid_request", "unknown_tool"),
      "keenable_request_rejected", "provider_response_failed"),
     (("rate_limit_per_second", "public_rate_limit_per_second", "public_rate_limit_hourly",
-      "public_rate_limit_domain", "keyless_monthly_budget_exhausted"), "keenable_rate_limited", "rate_limited"),
+      "public_rate_limit_domain", "keyless_monthly_budget_exhausted", "rate_limited", "fetch_rate_limited",
+      "search_rate_limited"), "keenable_rate_limited", "rate_limited"),
     (("public_domain_requires_api_key",), "keenable_auth_required", "not_configured"),
-    (("page_not_found", "target_unreachable", "a_code_added_later"), "keenable_tool_error",
+    (("page_not_found", "target_unreachable", "target_rate_limited", "a_code_added_later"), "keenable_tool_error",
      "provider_response_failed"),
 ) for code in codes]
 
@@ -339,7 +339,7 @@ class KeenableReplyTests(unittest.TestCase):
         if reply is not None:
             peer.tool_responses = [reply if isinstance(reply, tuple) else tool_reply(json.dumps(reply))]
         result = tool(arguments, transport=peer)
-        self.sent = peer.calls[-1]["payload"]["params"]
+        self.sent, self.methods = peer.calls[-1]["payload"]["params"], peer.methods
         return result
 
     def fetch(self, reply=None, **arguments):
@@ -378,6 +378,16 @@ class KeenableReplyTests(unittest.TestCase):
         self.assertLessEqual({"raw", "service_warnings"} & set(result), set())
         self.assertIn("synthetic-call", self.search(REPLIES["search"], include_raw=True)["raw"])
 
+    def test_a_row_without_an_address_stays_but_the_reply_is_partial(self):
+        whole, bare = {"title": "Whole", "url": "https://example.org/a"}, {"title": "Title only", "url": None}
+        for rows in ([whole, bare], [bare]):
+            with self.subTest(rows=len(rows)):
+                result = self.search({"results": rows})
+                self.assertEqual([(row["title"], row["url"]) for row in result["results"]],
+                                 [(row["title"], row["url"] or "") for row in rows])
+                self.assertEqual((result["parse_status"], json.loads(result.get("raw", "null"))),
+                                 ("partial", {"results": rows}))
+
     def test_a_search_warning_and_a_missing_date_are_reported(self):
         result = self.search(REPLIES["search_warning"])
         self.assertEqual(result["service_warnings"], [{"code": "", "message": REPLIES["search_warning"]["warning"]}])
@@ -397,7 +407,6 @@ class KeenableReplyTests(unittest.TestCase):
         page = REPLIES["page"]
         result = self.fetch(page, url="http://www.arxiv.org/abs/1706.03762")
         self.assertEqual(result["content"], page["content"])
-        self.assertIn("Ashish Vaswani", result["content"])
         self.assertEqual(result["served"], {"served_title": page["title"], "served_url": page["url"],
                                             "published": "2017-06-12"})
         self.assertEqual((result["content_chars_total"], result["measured"]["content_chars"], result["total_chars"]),
@@ -427,6 +436,23 @@ class KeenableReplyTests(unittest.TestCase):
                 self.assertIn(named, failed["message"])
                 self.assertLess(len(failed["message"]), 700)
 
+    def test_an_explicit_failure_is_not_a_page_whatever_text_comes_with_it(self):
+        error = {"code": "target_timeout", "message": "Synthetic timeout"}
+        for reply, named in ((tool_reply('{"content": "Page"}', error=error), "Synthetic timeout"),
+                             ({"content": "Page", "status": "ok", "error": error}, "Synthetic timeout"),
+                             ({"content": "", "status": "failed", "error": error}, "Synthetic timeout"),
+                             ({"content": "", "status": "failed"}, "failed"), ({"content": "", "status": "error"}, "error"),
+                             ({"content": "", "status": "no_content"}, "no_content"),
+                             ({"content": "", "status": "invalid_url"}, "invalid_url")):
+            with self.subTest(reply=reply):
+                failed = self.fetch(reply)
+                self.assertEqual((failed["ok"], failed.get("error"), failed.get("error_class")),
+                                 (False, "keenable_protocol_error", "not_read"))
+                self.assertIn(named, failed["message"])
+        for error in (None, "", {}):  # an empty ``error`` reports nothing
+            with self.subTest(error=error):
+                self.assertTrue(self.fetch({"content": "", "status": "ok", "error": error})["ok"])
+
     def test_the_cap_indicator_follows_the_service(self):
         for text, truncated, prompt, at_cap in (
                 ("x" * 600, True, None, True), ("x" * 600, False, None, False), ("x" * 600, None, None, True),
@@ -439,10 +465,17 @@ class KeenableReplyTests(unittest.TestCase):
 
     def test_a_cut_answer_gets_other_advice_than_a_cut_page(self):
         reply = {"content": "x" * 600, "truncated": True, "total_chars": 915}
-        [page] = plugin._notes(self.fetch(reply))
-        [answer] = plugin._notes(self.fetch(reply, prompt="Why?"))
-        self.assertIn("Ask a focused question", page)
-        self.assertIn("Raise the page text limit", answer)
+        for sent, words in ((reply, ("600", "915")), ({**reply, "total_chars": 91500}, ("600", "91,500")),
+                            ({**reply, "total_chars": None}, ("may continue",)),
+                            ({**reply, "total_chars": 600}, ("may continue",))):
+            with self.subTest(total_chars=sent["total_chars"]):
+                [page] = plugin._notes(self.fetch(sent))
+                [answer] = plugin._notes(self.fetch(sent, prompt="Why?"))
+                for word in words:
+                    self.assertIn(word, page)
+                    self.assertIn(word, answer)
+                self.assertIn("Ask a focused question", page)
+                self.assertIn("Raise the page text limit", answer)
 
     def test_freshness_is_what_the_reply_confirms(self):
         old = client.STALE_INDICATOR
@@ -489,11 +522,23 @@ class KeenableReplyTests(unittest.TestCase):
             with self.subTest(tail=tail):  # "" leaves only Request:
                 result = self.fetch(tool_reply(tool_error("public_rate_limit_hourly", tail), isError=True))
                 self.assertEqual(result["error"], "keenable_rate_limited")
+        named = "Synthetic reason, see Docs: above (invalid_parameter) Fix: Advice"
+        self.assertEqual(self.fetch(tool_reply(named, isError=True))["error"], "keenable_request_rejected")
         for text in ("Synthetic reason without a code", "Synthetic reason (invalid_parameter)",
                      "Synthetic reason (invalid_parameter) and more. Fix: Advice",
-                     "Synthetic reason. Fix: Correct it (invalid_parameter) Docs: https://docs.example/", ""):
+                     "Synthetic (page_not_found) Fix: Correct it (invalid_parameter) Docs: https://docs.example/", ""):
             with self.subTest(text=text):
                 self.assertEqual(self.fetch(tool_reply(text, isError=True))["error"], "keenable_tool_error")
+
+    def test_a_long_address_leaves_room_for_the_reason_and_the_fix(self):
+        address = f"https://example.org/{'a' * 3000}"
+        text = REPLIES["error_invalid_parameter"][0].replace("not a url", address)
+        result = self.fetch(tool_reply(text, isError=True), url=address)
+        self.assertEqual((result["error"], result["message_truncated"], result["message_chars_total"]),
+                         ("keenable_request_rejected", True, len(text)))
+        self.assertTrue(result["message"].startswith("Error fetching https://example.org/aaa"))
+        self.assertTrue(result["message"].endswith(text.split(address, 1)[1]), result["message"][-300:])
+        self.assertLessEqual(len(result["message"]), client.ERROR_MESSAGE_LIMIT)
 
     def test_guidance_for_a_refused_site_does_not_claim_the_whole_service_needs_a_key(self):
         view = plugin._present(self.fetch(tool_reply(tool_error("public_domain_requires_api_key"), isError=True)))
@@ -502,18 +547,21 @@ class KeenableReplyTests(unittest.TestCase):
 
     def test_an_http_rate_limit_says_how_long_to_wait(self):
         limited = {"code": "public_rate_limit_hourly", "retry_after_seconds": 1800}
-        coded = "(429, public_rate_limit_hourly). Not retried automatically. Retry after: 1800s. Vendor said: Quota"
+        coded = ("public_rate_limit_hourly", "1800s", "Quota")  # the service's code, its wait and its words
         for headers, text, expected in (
-                ({"Retry-After": "17"}, "Quota", "(429). Not retried automatically. Retry after: 17s. Vendor said: Quota"),
+                ({"Retry-After": "17"}, "Quota", ("17s", "Quota")),
                 ({}, json.dumps({"message": "Quota", **limited}), coded),
-                ({}, "", "Retry after: not given."),
-                ({}, json.dumps({"error": {"message": ["Quota"], "data": {"code": 7}}}), "(429). "),
-                ({"Retry-After": "9" * 5000}, json.dumps({"message": "Quota" * 900, "code": "c" * 5000}), "(429, ccc")):
+                ({}, "", ("not given",)),
+                ({}, json.dumps({"error": {"message": ["Quota"], "data": {"code": 7}}}), ("not given", "Quota")),
+                ({"Retry-After": "9" * 5000}, json.dumps({"message": "Quota" * 900, "code": "c" * 5000}),
+                 ("ccc", "999", "Quota"))):
             with self.subTest(expected=expected):
                 result = self.search((429, headers, text))
                 self.assertEqual((result["error"], result["http_status"]), ("keenable_rate_limited", 429))
-                self.assertIn(expected, result["message"])
+                for part in expected:
+                    self.assertIn(part, result["message"])
                 self.assertLess(len(result["message"]), 700)
+                self.assertEqual(self.methods, LEGS)  # sent once
         # Outside tools/call the service answers with the JSON-RPC error of the request itself.
         client.reset_session_cache()
         peer = MCPTransport()
@@ -522,7 +570,8 @@ class KeenableReplyTests(unittest.TestCase):
                                 "error": {"code": -32000, "message": "Quota", "data": limited}}
         result = client.search({"query": "Synthetic test"}, transport=peer)
         self.assertEqual((result["error"], peer.methods), ("keenable_rate_limited", ["initialize"]))
-        self.assertIn(coded, result["message"])
+        for part in coded:
+            self.assertIn(part, result["message"])
 
 
 KEYLESS = {"status": "ok", "values": {}, "missing": ["KEENABLE_API_KEY"]}
@@ -872,8 +921,9 @@ class KeenableSourceTests(unittest.TestCase):
         peer.tool_responses = [(503, {"Content-Length": "999"}, "Synthetic outage")]
         self.assertRefused(self.search(peer), "provider_response_failed")
 
-    def test_a_reply_to_another_request_is_not_this_search(self):
-        result = {"content": [{"type": "text", "text": found({"title": "Good", "url": "https://example.org/a"})}]}
+    def test_a_reply_to_another_request_is_not_this_answer(self):
+        text = found({"title": "Good", "url": "https://example.org/a"}, content="Page")  # readable as either answer
+        result = {"content": [{"type": "text", "text": text}]}
         for envelope in ({"jsonrpc": "2.0", "id": 3}, {"jsonrpc": "2.0", "id": "2"}, {"jsonrpc": "2.0", "id": True},
                          {"jsonrpc": "2.0", "id": None}, {"jsonrpc": "2.0"}, {"jsonrpc": "1.0", "id": 2}, {"id": 2}):
             with self.subTest(envelope=envelope):
@@ -882,10 +932,10 @@ class KeenableSourceTests(unittest.TestCase):
                 peer.tool_responses = [reply]
                 self.assertRefused(self.search(peer), "provider_response_failed")
                 self.assertEqual(peer.methods, LEGS)
-                # The two tools and the widget read such a reply as they did before.
-                client.reset_session_cache()
-                peer.tool_responses = [reply]
-                self.assertTrue(client.search({"query": "Synthetic test"}, transport=peer)["ok"])
+                for tool, arguments in ((client.search, {"query": "Synthetic test"}),
+                                        (client.fetch, {"url": "https://example.org/a"})):
+                    peer.tool_responses = [reply]
+                    self.assertEqual(tool(arguments, transport=peer).get("error"), "keenable_protocol_error")
 
     def test_refusals_keep_their_cause(self):
         error = json.dumps({"jsonrpc": "2.0", "id": 2, "error": {"code": -32602, "message": "Synthetic refusal"}})
@@ -979,7 +1029,7 @@ class KeenableSourceTests(unittest.TestCase):
             peer.tool_responses = [response]
             return result, client.search({"query": "Synthetic test"}, transport=peer)
 
-        for metadata in ({}, {"isError": False}):
+        for metadata in ({}, {"isError": False}, {"error": None}):
             result, tool = run([empty], **metadata)
             self.assertEqual(result, {"status": "empty", "results": []})
             self.assertEqual((tool["parse_status"], tool["count"], tool["blocks_unrecognized"]), ("no_records", 0, 0))
@@ -996,14 +1046,28 @@ class KeenableSourceTests(unittest.TestCase):
             ([empty], {}, {"structuredContent": {"results": [{}]}}),
             ([empty], {}, {"isError": 0}),
             ([empty], {"error": "Synthetic notice"}, {}),
+            ([empty], {"error": None}, {}),  # a JSON-RPC result has no ``error`` beside it, not even null
+            ([empty], {}, {"error": {"message": "Synthetic notice"}}),
+            ([{"type": "text", "text": found(error="Synthetic notice")}], {}, {}),
         ):
             with self.subTest(content=content, reply=reply, metadata=metadata):
                 result, tool = run(content, reply, **metadata)
                 self.assertRefused(result, "provider_response_failed", status="unparsed")
-                self.assertEqual((tool["parse_status"], tool["raw"]), ("unparsed", empty["text"]))
+                self.assertEqual((tool["parse_status"], tool["raw"]), ("unparsed", content[0]["text"]))
         self.assertRefused(run([empty], isError=True)[0], "provider_response_failed")
-        self.assertEqual(run([{"type": "text", "text": found(good)}], structuredContent={"other": "beside a row"})[0],
-                         {"status": "ok", "results": [good]})
+        # The same signs beside a found row: an error makes the list partial, anything else leaves it whole.
+        for text, reply, metadata, status, parsed in (
+            (found(good), {"error": "Synthetic notice"}, {}, "partial", "partial"),
+            (found(good), {}, {"error": {"message": "Synthetic notice"}}, "partial", "partial"),
+            (found(good, error="Synthetic notice"), {}, {}, "partial", "partial"),
+            (found(good), {}, {"error": None}, "ok", "records"),
+            (found(good), {}, {"structuredContent": {"other": "beside a row"}}, "ok", "records"),
+        ):
+            with self.subTest(text=text, reply=reply, metadata=metadata):
+                result, tool = run([{"type": "text", "text": text}], reply, **metadata)
+                self.assertEqual(result, {"status": status, "results": [good]})
+                self.assertEqual((tool["parse_status"], [row["url"] for row in tool["results"]], tool.get("raw")),
+                                 (parsed, [good["url"]], text if parsed == "partial" else None))
 
     def test_source_reports_a_clipped_snippet_and_omits_remote_error_text(self):
         peer = MCPTransport()

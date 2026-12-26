@@ -211,14 +211,18 @@ ERROR_CLASSES: Dict[str, str] = {
 _SERVICE_CODES: Dict[str, str] = {
     **dict.fromkeys(("invalid_parameter", "unknown_parameter", "missing_parameter", "invalid_request",
                      "unknown_tool"), "keenable_request_rejected"),
+    # The last three are limits inside Keenable; ``target_rate_limited`` is the site's own and is not here.
     **dict.fromkeys(("rate_limit_per_second", "public_rate_limit_per_second", "public_rate_limit_hourly",
-                     "public_rate_limit_domain", "keyless_monthly_budget_exhausted"), "keenable_rate_limited"),
+                     "public_rate_limit_domain", "keyless_monthly_budget_exhausted", "rate_limited",
+                     "fetch_rate_limited", "search_rate_limited"), "keenable_rate_limited"),
     "public_domain_requires_api_key": "keenable_auth_required",  # this one site needs a key, not the whole service
 }
-#: What the service appends to an error message, in its order; the code stands in
-#: parentheses right before the first of them.
-_ERROR_SUFFIX = re.compile(r"\s(?:Fix|Retry after|Docs|Request):")
-_ERROR_CODE = re.compile(r"\(([a-z][a-z0-9_]*)\)$")
+#: The code of an error stands in parentheses right before the first line the service appends to its message.
+_ERROR_CODE = re.compile(r"\(([a-z][a-z0-9_]*)\)\s+(?:Fix|Retry after|Docs|Request):")
+#: The ``status`` of an entry that is not a page. The service documents the first three.
+_FAILED_STATUSES = ("invalid_url", "no_content", "failed", "error")
+#: An unbroken run too long for an error message: the page address, which the service repeats before the reason.
+_LONG_RUN = re.compile(r"(\S{200})\S+(\S)")
 
 #: (url, body, headers, timeout) -> (status, lowercased_headers, text)
 Transport = Callable[[str, bytes, Dict[str, str], float], Tuple[int, Dict[str, str], str]]
@@ -280,7 +284,9 @@ class KeenableError(Exception):
         is not evidence that a source lacks the requested information. The
         sentence explaining that lives in the tool description, not here.
         """
-        message, truncated, total = clip(self.message, ERROR_MESSAGE_LIMIT)
+        message = self.message
+        if len(message) > ERROR_MESSAGE_LIMIT:
+            message = clip(_LONG_RUN.sub(r"\1…\2", message), ERROR_MESSAGE_LIMIT)[0]
         out: Dict[str, Any] = {
             "ok": False,
             "tool": tool,
@@ -291,9 +297,9 @@ class KeenableError(Exception):
             "http_status": self.http_status,
             "vendor_limits": VENDOR_LIMITS,
         }
-        if truncated:
+        if message != self.message:
             out["message_truncated"] = True
-            out["message_chars_total"] = total
+            out["message_chars_total"] = len(self.message)
         return out
 
 
@@ -562,6 +568,10 @@ def _request(
         if code == -32001 and session_id:
             raise KeenableError("keenable_session_lost", f"MCP session not found: {message}", status, session_id)
         raise KeenableError("keenable_protocol_error", f"JSON-RPC error {code}: {message}", status)
+    if "id" in payload and (decoded.get("jsonrpc") != "2.0" or type(decoded.get("id")) is not int
+                            or decoded["id"] != payload["id"]):
+        raise KeenableError("keenable_protocol_error",
+                            f"{payload['method']} reply does not carry this request's JSON-RPC version and id")
     decoded["_headers"] = reply_headers
     return decoded
 
@@ -593,8 +603,7 @@ def _initialize(
         deadline,
     )
     result = decoded.get("result")
-    if (decoded.get("jsonrpc") != "2.0" or type(decoded.get("id")) is not int
-            or decoded["id"] != 1 or not isinstance(result, dict)):
+    if not isinstance(result, dict):
         raise KeenableError("keenable_protocol_error", "initialize returned an invalid JSON-RPC result")
     protocol_version = result.get("protocolVersion")
     if protocol_version != PROTOCOL_VERSION:
@@ -648,12 +657,12 @@ class Reply(NamedTuple):
     raw: str  # the text blocks as sent, for inspection only: blocks are never joined to be parsed
     blocks: int  # MCP content blocks, readable or not
     bare: bool  # one block and no sign beside it that an empty list is not the whole answer
+    error: Any = None  # a non-empty ``error`` beside or inside a result that is not marked as an error
 
 
 def _tool_error(text: str) -> KeenableError:
     """The service's error text, typed by its own code when it names one."""
-    suffix = _ERROR_SUFFIX.search(text)
-    code = _ERROR_CODE.search(text[:suffix.start()].rstrip()) if suffix else None
+    code = _ERROR_CODE.search(text)
     return KeenableError(_SERVICE_CODES.get(code[1] if code else "", "keenable_tool_error"),
                          text or "Keenable reported a tool error")
 
@@ -672,7 +681,6 @@ def _call_once(
     key: str,
     transport: Transport,
     deadline: Optional[float] = None,
-    match_reply: bool = False,
 ) -> Reply:
     session_id, version = _ensure_session(key, transport, deadline)
     decoded = _request(
@@ -684,9 +692,6 @@ def _call_once(
         deadline,
         version,
     )
-    if match_reply and (decoded.get("jsonrpc") != "2.0" or type(decoded.get("id")) is not int or decoded["id"] != 2):
-        raise KeenableError("keenable_protocol_error", "tools/call reply does not carry this request's JSON-RPC "
-                                                       "version and id")
     result = decoded.get("result")
     if not isinstance(result, dict):
         raise KeenableError("keenable_protocol_error", "tools/call returned no result object")
@@ -699,14 +704,16 @@ def _call_once(
     raw = "\n".join(text for text in texts if text).strip()
     if not raw:
         raise KeenableError("keenable_protocol_error", "tools/call returned no text content")
+    data = _json_object(first)
+    error = decoded.get("error") or result.get("error") or data.get("error")
     bare = (len(content) == 1 and result.get("isError", False) is False
-            and "structuredContent" not in result and "error" not in decoded)
-    return Reply(_json_object(first), raw, len(content), bare)
+            and "structuredContent" not in result and "error" not in decoded and not error)
+    return Reply(data, raw, len(content), bare, error)
 
 
 def call_tool(
     name: str, arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None, *,
-    resend: bool = True, match_reply: bool = False,
+    resend: bool = True,
 ) -> Reply:
     """Call one vendor tool, re-initializing the session at most once.
 
@@ -719,14 +726,11 @@ def call_tool(
     ``resend=False`` sends the call once: the server may have accepted it before the
     session was lost. The loss is raised as ``keenable_session_lost``, and only the
     next separate call re-initializes.
-
-    ``match_reply=True`` accepts a result only from a reply that names JSON-RPC 2.0 and
-    this request's id; anything else is a ``keenable_protocol_error``.
     """
     active = transport or _urllib_transport
     deadline = time.monotonic() + OPERATION_BUDGET_SEC
     try:
-        return _call_once(name, arguments, key, active, deadline, match_reply)
+        return _call_once(name, arguments, key, active, deadline)
     except KeenableError as first:
         if first.code != "keenable_session_lost":
             raise
@@ -735,7 +739,7 @@ def call_tool(
             raise
     reset_session_cache()
     try:
-        return _call_once(name, arguments, key, active, deadline, match_reply)
+        return _call_once(name, arguments, key, active, deadline)
     except KeenableError as second:
         if second.code == "keenable_session_lost":
             raise KeenableError(
@@ -1003,10 +1007,10 @@ def read_records(reply: Reply) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Search reply -> usable records plus parse ACCOUNTING, so one good row never hides the loss of another.
 
     ``parse_status``:
-      ``records``    every row is usable and the reply is exactly one text block
-      ``partial``    usable rows beside a broken row or another block
+      ``records``    every row has an address and the reply is exactly one text block that reports no error
+      ``partial``    usable rows, but one has only a title or stands beside a broken row, another block or an error
       ``no_records`` the service's confirmed empty list, with nothing beside it
-      ``unparsed``   anything else, including an empty list beside another block
+      ``unparsed``   anything else, including an empty list beside another block or an error
     """
     rows = reply.data.get("results")
     listed = isinstance(rows, list)
@@ -1019,7 +1023,8 @@ def read_records(reply: Reply) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     # The block that holds the list counts as its rows; any other block counts as one.
     total = len(rows) + reply.blocks - 1 if listed else reply.blocks
     if usable:
-        status = "records" if len(usable) == total else "partial"
+        whole = not reply.error and sum(bool(record["url"]) for record in usable) == total
+        status = "records" if whole else "partial"
     else:
         status = "no_records" if listed and not rows and reply.bare else "unparsed"
     return usable, {
@@ -1304,10 +1309,10 @@ def _bound_records(
 
 def search(
     arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None, *, preserve_query: bool = False,
-    resend: bool = True, match_reply: bool = False, accept_link: Optional[Callable[[str], bool]] = None,
+    resend: bool = True, accept_link: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
-    """Normalized search envelope. Never raises for a vendor/transport failure. ``resend``, ``match_reply``: see
-    ``call_tool``. ``accept_link`` opts in to retaining only whole links accepted by the caller."""
+    """Normalized search envelope. Never raises for a vendor/transport failure. ``resend``: see ``call_tool``.
+    ``accept_link`` opts in to retaining only whole links accepted by the caller."""
     auth = "api_key" if key else "keyless"
     # Normalized ONCE, here, rather than with `arguments or {}` at each use: the
     # later `arguments.get("include_raw")` read the caller's object directly, so
@@ -1331,7 +1336,7 @@ def search(
     vendor_args.setdefault("snippet_max_length", DEFAULT_SNIPPET_MAX_LENGTH)
     try:
         reply = call_tool("search_web_pages", {**vendor_args, "output_format": "json"}, key, transport,
-                          resend=resend, match_reply=match_reply)
+                          resend=resend)
     except KeenableError as exc:
         return exc.to_dict("search_web_pages", auth)
 
@@ -1450,7 +1455,15 @@ def fetch(
     if live:
         request["max_age_hours"] = 0
     try:
-        page = call_tool("fetch_page_content", request, key, transport).data
+        reply = call_tool("fetch_page_content", request, key, transport)
+        page = reply.data
+        if reply.error or page.get("status") in _FAILED_STATUSES:
+            raise KeenableError(
+                "keenable_protocol_error",
+                "Keenable reported a failure in place of the page, so no page was read. "
+                f"Status: {page.get('status', 'not given')}. "
+                f"Error: {json.dumps(reply.error or 'not given', ensure_ascii=False)}",
+            )
         if not isinstance(page.get("content"), str):
             names = ", ".join(clip(name, FIELD_NAME_LIMIT)[0] for name in list(page)[:MAX_NAMED_FIELDS])
             more = f" and {len(page) - MAX_NAMED_FIELDS} more" if len(page) > MAX_NAMED_FIELDS else ""
@@ -1510,6 +1523,7 @@ def fetch(
     }
     payload.update(cap)
     # The vendor's count of the whole page text, or of the whole answer to ``prompt``. None: it sent none.
+    # The key itself is always present: widget.js knows a result saved by 0.5.0 by its absence.
     payload["total_chars"] = page.get("total_chars") if type(page.get("total_chars")) is int else None
     _add_service_warnings(payload, warnings)
     # Bounded AFTER the redirect comparison, which ran on the full values above, so a

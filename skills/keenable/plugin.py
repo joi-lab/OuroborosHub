@@ -121,13 +121,13 @@ _FETCH_SCHEMA: Dict[str, Any] = {
 _ERROR_GUIDANCE = {
     "keenable_auth_invalid_key": "The optional API key was rejected. Correct or remove KEENABLE_API_KEY in Settings → Secrets.",
     "keenable_auth_required": "Keenable asks for an API key for this request; others may still work without one. A key goes in Settings → Secrets as KEENABLE_API_KEY.",
-    "keenable_rate_limited": "Keenable's request limit was reached. Its message says how long to wait before a retry.",
+    "keenable_rate_limited": "Keenable is limiting requests. Its message says how long to wait before a retry.",
     "keenable_server_error": "Keenable's service failed. Retry later.",
     "keenable_timeout": "Keenable did not answer in time. Retry or try a more focused request.",
     "keenable_transport_error": "Keenable could not be reached. Check the connection and retry.",
     "keenable_bad_request": "Check the request fields.",
     "keenable_session_lost": "The connection session expired and could not be restored.",
-    "keenable_request_rejected": "Keenable rejected the request itself, so another page will not help. Check the address and dates; if they are right, update the skill.",
+    "keenable_request_rejected": "Keenable rejected the request itself. Check the address and dates; if they are right, update the skill.",
     "keenable_tool_error": "Keenable could not retrieve this content. Try another source or retrieval route.",
     "keenable_protocol_error": "Keenable returned an unreadable response. Retry or inspect the response details.",
 }
@@ -292,7 +292,7 @@ def web_search(api: Any, query: str) -> Dict[str, Any]:
         if len(query) > _SOURCE_QUERY_LIMIT:
             raise _Refused(f"query is too long (max {_SOURCE_QUERY_LIMIT} characters)", "query_limit")
         found = client_search({"query": query}, _source_key(api), _guarded(api), preserve_query=True, resend=False,
-                              match_reply=True, accept_link=_is_link)
+                              accept_link=_is_link)
         if not found["ok"]:
             status = found["http_status"] or 0
             reason = _SOURCE_REASONS.get(found["error"], "provider_response_failed")
@@ -314,7 +314,7 @@ def web_search(api: Any, query: str) -> Dict[str, Any]:
 def _notes(payload: Dict[str, Any]) -> list[str]:
     notes = [f"Keenable: {entry['message'] or entry['code']}" for entry in payload.get("service_warnings", [])]
     if payload.get("parse_status") in {"partial", "unparsed"}:
-        notes.append("Some returned material could not be parsed. Inspect the raw response in Details.")
+        notes.append("The result list may be incomplete. Check the returned text in Details.")
     if payload.get("results_omitted"):
         notes.append(f"{payload['results_omitted']} additional results did not fit the tool's text budget.")
     if any(isinstance(row, dict) and row.get("snippet_truncated") for row in payload.get("results", [])):
@@ -325,10 +325,13 @@ def _notes(payload: Dict[str, Any]) -> list[str]:
         elif observed.get("conclusion") == "not_verifiable":
             notes.append(f"Returned metadata cannot verify the {name.replace('_', ' ')} filter.")
     if payload.get("content_truncated_by_skill") or "at_effective_cap" in payload.get("content_incompleteness_indicators", []):
-        notes.append(
-            "The answer reaches its limit and may continue. Raise the page text limit or ask a narrower question."
+        text, whole, advice = (
+            ("answer", "answer", "Raise the page text limit or ask a narrower question.")
             if payload.get("extraction_mode") == "prompt_extraction"
-            else "The text reaches its limit and may continue. Ask a focused question about the page.")
+            else ("text", "page", "Ask a focused question about the page."))
+        shown, total = len(payload.get("content") or ""), payload.get("total_chars") or 0
+        notes.append((f"Showing {shown:,} of the {whole}'s {total:,} characters." if total > shown
+                      else f"The {text} reaches its limit and may continue.") + f" {advice}")
     if "served_url_differs_from_request" in payload.get("content_incompleteness_indicators", []):
         notes.append("The served URL differs from the requested URL. Compare them in Details; it may be a redirect, canonical page or access screen.")
     if "body_under_500_chars" in payload.get("content_incompleteness_indicators", []):

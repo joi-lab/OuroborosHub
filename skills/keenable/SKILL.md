@@ -79,10 +79,12 @@ the whole index or of a fetched page. `service_warnings`, present in either tool
 result only when Keenable sent any, lists its own remarks (`code`, `message`).
 
 `parse_status` is `records`, `partial`, `no_records`, or `unparsed`.
-`partial` means some rows or blocks were discarded. `unparsed` means nothing
-usable was read. Both keep the reply in `raw`, subject to disclosed bounds; inspect
-it before calling the search empty. `no_records` is Keenable's confirmed empty
-list. It is not evidence that the information does not exist.
+`partial` means some rows or blocks were discarded, a row came without an address,
+or usable rows came with an error, so the list may be incomplete. `unparsed` means
+nothing usable was read, or an empty list came with an error. Both keep the reply in
+`raw`, subject to disclosed bounds; inspect it before calling the search empty.
+`no_records` is Keenable's confirmed empty list. It is not evidence that the
+information does not exist.
 
 ### `fetch_page_content`
 
@@ -120,6 +122,8 @@ establish absence in the rest of a page. A targeted question can help, unless
 Every agent response has an explicit `ok` boolean. Failures carry a typed `error`,
 `error_class`, bounded message and available HTTP status. `not_read` means no
 page content was produced, never evidence that a source lacks the requested fact.
+A page reply that carries an error or a failure status is `not_read`, whatever text
+came with it.
 `keenable_request_rejected` means Keenable refused the request itself: check the
 address and dates, and if they are right, update the skill.
 Authentication, local argument rejection, rate limiting, server errors, transport
@@ -127,9 +131,13 @@ failures, timeouts and protocol errors remain distinguishable.
 
 The client retains at most 12 search records, with 500-character metadata fields,
 1200-character snippets and a shared retained-text budget. The final serialized
-envelope is bounded to 13500 characters, including echoes and disclosures.
+envelope has a budget of 13500 characters, including echoes and disclosures. Text and
+records are cut to fit it. In the exceptional case where the metadata alone exceeds
+it, the envelope stays larger and gives its size in `envelope_over_budget_chars`.
 Page text has a 9500-character ceiling. Raw text and error messages have their own
-bounds. The constants and implementation live in `keenable_client.py`.
+bounds; an error over its bound first gives up the middle of a long address, to keep
+the reason and the fix where possible. The constants and implementation live in
+`keenable_client.py`.
 
 Cuts are explicit through fields such as `results_omitted`,
 `<field>_truncated`, `<field>_chars_total`, `raw_truncated`, `raw_chars_total`,
@@ -161,8 +169,8 @@ to `https://api.keenable.ai/mcp`, once, and follows no redirect. It returns
 `results` (`title`, `url`, `snippet`) and a `status`:
 
 - `ok`: every record was readable and has a complete HTTP(S) link.
-- `partial`: part of the reply was unreadable, or some records had no such link
-  or were shortened or left out to fit the output.
+- `partial`: part of the reply was unreadable or reported an error, or some records
+  had no such link or were shortened or left out to fit the output.
 - `empty`: Keenable returned its confirmed empty list.
 - `unparsed`: the reply held no readable list or no record with a complete
   HTTP(S) link. The separate `search_web_pages` tool keeps such a reply in `raw`.
@@ -240,7 +248,8 @@ state and verification details.
 - **0.5.1:** read pages again after Keenable renamed its tool arguments, and read
   its JSON replies instead of text. `cache.live` and the widget's label follow the
   reply. Rejected requests, limits and Keenable's warnings are reported in its own
-  words, and `no_records` is now a confirmed empty search.
+  words, and `no_records` is now a confirmed empty search. A reply that carries an
+  error or answers another request is never read as a page or an empty search.
 - **0.5.0:** offer Keenable as the source of the built-in `web_search` on apps
   with PluginAPI 2.9 or newer: one query to the fixed address, an optional key,
   no redirect and no second send. The two tools, the widget and their transport
