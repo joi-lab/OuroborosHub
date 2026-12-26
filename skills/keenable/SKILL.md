@@ -1,7 +1,7 @@
 ---
 name: keenable
 description: Focused web search and source reading, with site/date filters and a searchable page reader.
-version: 0.5.0
+version: 0.5.1
 type: extension
 runtime: python3
 entry: plugin.py
@@ -32,7 +32,7 @@ An API key is optional; the default path uses the vendor's public tier.
 | --- | --- |
 | A focused fact check or documentation lookup | `search_web_pages` returns candidate URLs and snippets to inspect. Include the relevant version and language in the query, then verify the original page. |
 | Sources from a particular site or period | Use `site`, publication dates, or index dates. The site may include subdomains. Returned metadata is evidence to inspect, not verified chronology. |
-| A known source URL | `fetch_page_content` returns page text as Markdown. `live: true` requests the current page instead of an indexed copy of unknown age. |
+| A known source URL | `fetch_page_content` returns page text as Markdown. `live: true` asks for a fresh copy; otherwise the age of the text is unknown. |
 | A specific detail beyond a page excerpt | Supply a focused `prompt`. Keenable's model extracts an answer; verify important claims against the source. |
 | A second retrieval route or no configured search-provider key | The keyless Keenable route can supply sources for Ouroboros's own reasoning or cross-check a search that another provider answered. It cannot corroborate a `web_search` that Keenable itself answered; see below. |
 | A broad report with many subquestions and source synthesis | Use an agentic or deep-research workflow, including Ouroboros's configured `web_search` path where appropriate. Keenable can provide or cross-check individual sources within it. |
@@ -75,22 +75,22 @@ Success contains `results` (`title`, `url`, `snippet`, `published`, `acquired`),
 was sent. `filter_observations` compares observable returned dates with those
 bounds; it never certifies the provider's whole filtering process.
 `index_freshness` describes the newest metadata actually returned, not the age of
-the whole index or of a fetched page.
+the whole index or of a fetched page. `service_warnings`, present in either tool's
+result only when Keenable sent any, lists its own remarks (`code`, `message`).
 
 `parse_status` is `records`, `partial`, `no_records`, or `unparsed`.
-`partial` means some blocks were discarded. `no_records` means the text contained
-no record-shaped blocks; inspect its retained `raw` message before interpreting
-it as an empty search. An empty search is not evidence that the information does
-not exist. `unparsed` means record-shaped text yielded no usable records.
-Raw text is retained for all non-clean parses, subject to disclosed bounds.
+`partial` means some rows or blocks were discarded. `unparsed` means nothing
+usable was read. Both keep the reply in `raw`, subject to disclosed bounds; inspect
+it before calling the search empty. `no_records` is Keenable's confirmed empty
+list. It is not evidence that the information does not exist.
 
 ### `fetch_page_content`
 
 - `url` (required): the source to read.
 - `max_chars`: requested text limit, default 8000, skill ceiling 9500.
   Larger requests are clamped and the effective limit is sent to the vendor.
-- `live`: default `false`. The indexed snapshot has no reported snapshot date;
-  use `true` when current page content matters.
+- `live`: default `false`, which requests no fresh copy. Use `true` when current
+  page content matters.
 - `prompt`: optional focused extraction question, at most 2000 characters.
   Omit it to receive page text rather than the vendor model's answer.
 
@@ -98,8 +98,11 @@ Raw text is retained for all non-clean parses, subject to disclosed bounds.
 {"url":"https://docs.python.org/3/library/pathlib.html","prompt":"Which Python version added the newline parameter to Path.read_text? Quote the version note."}
 ```
 
-`extraction_mode` distinguishes `full_page` from `prompt_extraction`. The
-`served` block reports the URL and title the vendor says it served. A changed
+Only `cache.live: true` confirms a fresh page. After `live: true`, `false` means an
+older copy came back because the fresh read failed; `null` means Keenable did not say.
+
+`extraction_mode` distinguishes `full_page` from `prompt_extraction`. The `served`
+block reports the URL, title and any publication date the vendor gives. A changed
 URL may be a normal redirect, canonical URL, consent page, or challenge; the
 observation alone does not decide which. A short body can be a legitimate short
 page. The caller interprets these facts.
@@ -107,14 +110,18 @@ page. The caller interprets these facts.
 `vendor_content_complete` is always `null`: successful extraction does not prove
 completeness. `content_truncated_by_skill` describes only local clipping, and
 `content_incompleteness_indicators: []` means no indicator was observed, not that
-nothing is missing. An excerpt that stops at its limit cannot establish absence
-in the rest of a page. A targeted question or another retrieval path can help.
+nothing is missing. `total_chars` is Keenable's length of the whole page text or,
+with `prompt`, of the whole answer. An excerpt that stops at its limit cannot
+establish absence in the rest of a page. A targeted question can help, unless
+`prompt_input_truncated` says that Keenable's model read only a part.
 
 ## Results, failures, and bounds
 
 Every agent response has an explicit `ok` boolean. Failures carry a typed `error`,
 `error_class`, bounded message and available HTTP status. `not_read` means no
 page content was produced, never evidence that a source lacks the requested fact.
+`keenable_request_rejected` means Keenable refused the request itself: check the
+address and dates, and if they are right, update the skill.
 Authentication, local argument rejection, rate limiting, server errors, transport
 failures, timeouts and protocol errors remain distinguishable.
 
@@ -151,22 +158,20 @@ original page.
 
 The internal `web_search_provider`, registered for those apps, sends one `query`
 to `https://api.keenable.ai/mcp`, once, and follows no redirect. It returns
-`results` (`title`, `url`, `snippet`) and a `status`. Each MCP content block is
-read separately, including when one block ends with a snippet:
+`results` (`title`, `url`, `snippet`) and a `status`:
 
 - `ok`: every record was readable and has a complete HTTP(S) link.
-- `partial`: some records were unreadable, had no such link, or were shortened
-  or left out to fit the output.
-- `empty`: Keenable returned its explicit no-matches reply.
-- `unparsed`: the reply held an unrecognized notice or no record with a
-  complete HTTP(S) link. The separate `search_web_pages` tool preserves raw
-  notices for inspection.
+- `partial`: part of the reply was unreadable, or some records had no such link
+  or were shortened or left out to fit the output.
+- `empty`: Keenable returned its confirmed empty list.
+- `unparsed`: the reply held no readable list or no record with a complete
+  HTTP(S) link. The separate `search_web_pages` tool keeps such a reply in `raw`.
 - `error`: the search did not complete; `reason_code` names the cause.
 
-The public tier is used only when Settings holds no key. Keenable refusing such
-a search is `not_configured`; its refusing the saved key is `auth_rejected`, and
-neither is tried the other way. Settings that cannot be read end the search as
-`settings_unknown` or `access_closed`, a key that is not granted as
+The public tier is used only when Settings holds no key. Keenable refusing such a
+search or one site in it is `not_configured`; its refusing the saved key is
+`auth_rejected`. Neither is tried the other way. Settings that cannot be read end
+the search as `settings_unknown` or `access_closed`, a key that is not granted as
 `missing_grants`. `stopped` means Stop ended the search, or could not be checked,
 before a request was sent. `rate_limited` and `redirect_refused` are Keenable's
 own answers. `provider_unreachable` means the query did not leave.
@@ -179,7 +184,6 @@ again.
 
 Ten keyless diagnostic calls on 2026-10-04 exercised English/Russian searches,
 site/date filters, a real empty reply, page extraction and a focused question.
-All returned successful MCP responses; all 25 normal search blocks were parsed.
 This is a bounded diagnostic sample, not a search benchmark.
 
 - The original Attention Is All You Need paper was the first result for the
@@ -189,10 +193,6 @@ This is a bounded diagnostic sample, not a search benchmark.
 - English and Russian Python documentation queries mixed versions and locales.
   Even naming a language/version did not guarantee a matching first result.
   Inspect the URL and page version rather than trusting rank alone.
-- The arXiv abstract extractor omitted the author list while retaining the
-  title, abstract and history. This reconfirmed an August observation; the
-  output itself did not mark the loss. Use the original page, another document
-  representation, or another retrieval route for authorship.
 - A capped Python documentation excerpt stopped before the requested method.
   A focused extraction question returned the correct version-change note.
 - Historical August probes also encountered challenge/consent pages, lost links
@@ -237,6 +237,10 @@ state and verification details.
 
 ## Changes
 
+- **0.5.1:** read pages again after Keenable renamed its tool arguments, and read
+  its JSON replies instead of text. `cache.live` and the widget's label follow the
+  reply. Rejected requests, limits and Keenable's warnings are reported in its own
+  words, and `no_records` is now a confirmed empty search.
 - **0.5.0:** offer Keenable as the source of the built-in `web_search` on apps
   with PluginAPI 2.9 or newer: one query to the fixed address, an optional key,
   no redirect and no second send. The two tools, the widget and their transport

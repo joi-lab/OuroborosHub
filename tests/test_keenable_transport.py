@@ -26,6 +26,14 @@ ROOT = Path(__file__).resolve().parents[1]
 # Actual 2026-10-04 keyless InitializeResult, without request/network identifiers.
 INITIALIZE = json.loads((ROOT / "tests/fixtures/keenable/initialize-sessionless.json")
                         .read_text(encoding="utf-8"))
+# Real 2026-12-26 replies in output_format json, cut short, with invented session, call and request ids.
+REPLIES = json.loads((ROOT / "tests/fixtures/keenable/replies-20261226.json").read_text(encoding="utf-8"))
+
+
+def found(*rows, **fields):
+    """The JSON text of a search reply with these rows."""
+    return json.dumps({"session_id": "ks_synthetic", "id": "srh_synthetic", **fields, "results": rows},
+                      ensure_ascii=False)
 
 
 class MCPTransport:
@@ -61,11 +69,12 @@ class MCPTransport:
             if isinstance(response, Exception):
                 raise response
             return response
-        text = "Title: Test source\nURL: https://example.org/\n"
+        source = {"title": "Test source", "url": "https://example.org/"}
         if payload["params"]["name"] == "search_web_pages":
-            text += "Published: 2026-10-01\nAcquired: 2026-10-04\nSnippets: Synthetic search result."
+            text = found({**source, "published_at": "2026-10-01T00:00:00Z", "acquired_at": "2026-10-04T08:00:00Z",
+                          "snippet": "Synthetic search result."})
         else:
-            text += "\nSynthetic page content."
+            text = json.dumps({**source, "content": "Synthetic page content."})
         return 200, {}, json.dumps({"jsonrpc": "2.0", "id": 2,
                                    "result": {"content": [{"type": "text", "text": text}]}})
 
@@ -88,7 +97,7 @@ class KeenableTransportTests(unittest.TestCase):
                 self.assertTrue(search["ok"], search)
                 self.assertEqual(search["results"][0]["url"], "https://example.org/")
                 self.assertTrue(fetch["ok"], fetch)
-                self.assertIn("Synthetic page content.", fetch["content"])
+                self.assertEqual(fetch["content"], "Synthetic page content.")
                 self.assertEqual(peer.methods, ["initialize", "notifications/initialized",
                                                 "tools/call", "tools/call"])
                 self.assertNotIn("MCP-Protocol-Version", peer.calls[0]["headers"])
@@ -302,6 +311,220 @@ class KeenableTransportTests(unittest.TestCase):
         self.assertIn("ALL ENVELOPE BOUNDS HOLD", result.stdout)
 
 
+def tool_error(code, tail="Fix: Synthetic advice (see the guide). Retry after: 30s Docs: https://docs.example/"):
+    """A tool error in the service's own form: its message, its code, then its suffixes."""
+    return (f"Error fetching https://example.org/a_(b): Synthetic reason (not a code) ({code}) {tail} "
+            "Request: synthetic-request")
+
+
+#: The service's error codes with the client's code and web_search's reason for each.
+SERVICE_ERRORS = [(code, error, reason) for codes, error, reason in (
+    (("invalid_parameter", "unknown_parameter", "missing_parameter", "invalid_request", "unknown_tool"),
+     "keenable_request_rejected", "provider_response_failed"),
+    (("rate_limit_per_second", "public_rate_limit_per_second", "public_rate_limit_hourly",
+      "public_rate_limit_domain", "keyless_monthly_budget_exhausted"), "keenable_rate_limited", "rate_limited"),
+    (("public_domain_requires_api_key",), "keenable_auth_required", "not_configured"),
+    (("page_not_found", "target_unreachable", "a_code_added_later"), "keenable_tool_error",
+     "provider_response_failed"),
+) for code in codes]
+
+
+class KeenableReplyTests(unittest.TestCase):
+    """What both tools send since the service renamed its fields, and how they read its JSON replies."""
+
+    def run_tool(self, tool, reply, arguments):
+        client.reset_session_cache()
+        self.addCleanup(client.reset_session_cache)
+        peer = MCPTransport()
+        if reply is not None:
+            peer.tool_responses = [reply if isinstance(reply, tuple) else tool_reply(json.dumps(reply))]
+        result = tool(arguments, transport=peer)
+        self.sent = peer.calls[-1]["payload"]["params"]
+        return result
+
+    def fetch(self, reply=None, **arguments):
+        return self.run_tool(client.fetch, reply, {"url": "https://example.org/", **arguments})
+
+    def search(self, reply=None, **arguments):
+        return self.run_tool(client.search, reply, {"query": "Synthetic test", **arguments})
+
+    def test_the_arguments_are_the_ones_the_service_takes(self):
+        base = {"urls": ["https://example.org/"], "max_chars": 8000, "output_format": "json"}
+        for arguments, expected in (({}, base), ({"live": False}, base), ({"live": True}, {**base, "max_age_hours": 0}),
+                                    ({"prompt": "Which one?", "max_chars": 50}, {**base, "prompt": "Which one?",
+                                                                                 "max_chars": 50})):
+            with self.subTest(arguments=arguments):
+                result = self.fetch(**arguments)
+                self.assertEqual(self.sent, {"name": "fetch_page_content", "arguments": expected})
+                self.assertEqual((result["url"], result["extraction_prompt"]),
+                                 ("https://example.org/", arguments.get("prompt", "")))
+        result = self.search(site="example.org", published_after="2026-01-01")
+        echoed = {"site": "example.org", "published_after": "2026-01-01", "snippet_max_length": 400}
+        self.assertEqual(self.sent, {"name": "search_web_pages", "arguments": {
+            "query": "Synthetic test", **echoed, "output_format": "json"}})
+        self.assertEqual(result["filters_requested"], echoed)
+
+    def test_an_ordinary_search_keeps_its_links_and_dates(self):
+        rows = REPLIES["search"]["results"]
+        result = self.search(REPLIES["search"], published_after="2026-12-10")
+        self.assertEqual(result["results"], [
+            {"title": row["title"], "url": row["url"], "published": row["published_at"][:10],
+             "acquired": row["acquired_at"][:10], "snippet": row["snippet"]} for row in rows])
+        self.assertEqual((result["parse_status"], result["blocks_total"], result["records_recognized"]),
+                         ("records", 2, 2))
+        self.assertEqual(result["filter_observations"]["published_after"]["conclusion"], "observed_conflict")
+        self.assertEqual(result["index_freshness"]["newest_acquired_observed"], "2026-12-24")
+        self.assertNotIn("synthetic-call", json.dumps(result))
+        self.assertLessEqual({"raw", "service_warnings"} & set(result), set())
+        self.assertIn("synthetic-call", self.search(REPLIES["search"], include_raw=True)["raw"])
+
+    def test_a_search_warning_and_a_missing_date_are_reported(self):
+        result = self.search(REPLIES["search_warning"])
+        self.assertEqual(result["service_warnings"], [{"code": "", "message": REPLIES["search_warning"]["warning"]}])
+        self.assertEqual(result["results"][0]["published"], "")
+        self.assertEqual(plugin._notes(result), [f"Keenable: {REPLIES['search_warning']['warning']}"])
+        listed = {"code": "deprecated_parameter", "path": "/mode", "message": "Synthetic deprecation"}
+        warnings = [listed, "not an entry", {"path": "/x"}, *[{"code": "other", "message": "m" * 400}] * 5]
+        result = self.search({"warning": "First", "warnings": warnings, "results": []})
+        kept = result["service_warnings"]
+        self.assertEqual(kept[:2], [{"code": "", "message": "First"},
+                                    {"code": "deprecated_parameter", "message": "Synthetic deprecation"}])
+        self.assertEqual((len(kept), result["service_warnings_omitted"]), (client.MAX_SERVICE_WARNINGS, 3))
+        self.assertEqual((len(kept[-1]["message"]), kept[-1]["message_chars_total"]),
+                         (client.WARNING_MESSAGE_LIMIT, 400))
+
+    def test_a_page_is_its_content_and_its_address_comes_from_the_service(self):
+        page = REPLIES["page"]
+        result = self.fetch(page, url="http://www.arxiv.org/abs/1706.03762")
+        self.assertEqual(result["content"], page["content"])
+        self.assertIn("Ashish Vaswani", result["content"])
+        self.assertEqual(result["served"], {"served_title": page["title"], "served_url": page["url"],
+                                            "published": "2017-06-12"})
+        self.assertEqual((result["content_chars_total"], result["measured"]["content_chars"], result["total_chars"]),
+                         (len(page["content"]),) * 3)
+        self.assertIs(result["measured"]["served_url_matches_request"], True)
+        self.assertNotIn("service_warnings", result)
+        moved = self.fetch(REPLIES["page_live_cut"], url="https://docs.python.org/library/pathlib.html", live=True)
+        self.assertEqual(moved["content_incompleteness_indicators"],
+                         ["served_url_differs_from_request", "at_effective_cap", client.SHORT_BODY_INDICATOR])
+        self.assertEqual((moved["cache"]["live"], moved["total_chars"]), (True, 67224))
+
+    def test_an_empty_page_was_read_and_a_page_without_text_was_not(self):
+        empty = self.fetch({"url": "https://example.org/", "content": "", "status": "a status added later"})
+        self.assertEqual((empty["ok"], empty["content"], empty["served"]),
+                         (True, "", {"served_title": "", "served_url": "https://example.org/"}))
+        self.assertIn(client.SHORT_BODY_INDICATOR, empty["content_incompleteness_indicators"])
+        self.assertIsNone(empty["total_chars"])
+        self.assertNotIn("service_warnings", empty)
+        for reply, named in (({"id": "x", "pages": [], "content": None}, "Fields received: id, pages, content"),
+                             ({"id": "x", "text": "Page"}, "Fields received: id, text"),
+                             ({f"{n}{'f' * 90}": 1 for n in range(20)}, " and 8 more"),
+                             ([], "not a JSON object"), (tool_reply("Title: Old text reply"), "not a JSON object")):
+            with self.subTest(named=named):
+                failed = self.fetch(reply)
+                self.assertEqual((failed["ok"], failed["error"], failed["error_class"]),
+                                 (False, "keenable_protocol_error", "not_read"))
+                self.assertIn(named, failed["message"])
+                self.assertLess(len(failed["message"]), 700)
+
+    def test_the_cap_indicator_follows_the_service(self):
+        for text, truncated, prompt, at_cap in (
+                ("x" * 600, True, None, True), ("x" * 600, False, None, False), ("x" * 600, None, None, True),
+                ("x" * 599, None, None, False), ("x" * 599, True, None, True),
+                ("x" * 600, None, "Why?", False), ("x" * 600, True, "Why?", True)):
+            with self.subTest(chars=len(text), truncated=truncated, prompt=prompt):
+                reply = {"content": text, **({} if truncated is None else {"truncated": truncated})}
+                result = self.fetch(reply, max_chars=600, **({"prompt": prompt} if prompt else {}))
+                self.assertEqual(result["content_incompleteness_indicators"], ["at_effective_cap"] if at_cap else [])
+
+    def test_a_cut_answer_gets_other_advice_than_a_cut_page(self):
+        reply = {"content": "x" * 600, "truncated": True, "total_chars": 915}
+        [page] = plugin._notes(self.fetch(reply))
+        [answer] = plugin._notes(self.fetch(reply, prompt="Why?"))
+        self.assertIn("Ask a focused question", page)
+        self.assertIn("Raise the page text limit", answer)
+
+    def test_freshness_is_what_the_reply_confirms(self):
+        old = client.STALE_INDICATOR
+        for live, stale, expected in ((True, True, False), (True, False, True), (True, None, None),
+                                      (True, "no", None), (False, None, False), (False, True, False)):
+            with self.subTest(live=live, stale=stale):
+                result = self.fetch({"content": "x" * 600, **({} if stale is None else {"stale": stale})}, live=live)
+                self.assertIs(result["cache"]["live"], expected)
+                self.assertEqual(result["content_incompleteness_indicators"], [old] if live and stale is True else [])
+
+    def test_a_prompt_answer_says_when_it_covers_less_than_the_page(self):
+        reply = REPLIES["page_prompt_warning"]
+        result = self.fetch(reply, prompt="How does the book end?", url=reply["url"])
+        [warning] = reply["warnings"]
+        self.assertEqual(result["service_warnings"], [{"code": warning["code"], "message": warning["message"]}])
+        self.assertEqual(result["content_incompleteness_indicators"], ["prompt_input_truncated"])
+        self.assertEqual(result["served"]["served_title"], "")
+        self.assertEqual(plugin._notes(result), [f"Keenable: {warning['message']}"])
+        cut = {"code": "prompt_answer_truncated", "path": "/prompt", "message": "Synthetic answer limit"}
+        result = self.fetch({**reply, "warnings": [cut, warning]}, prompt="Why?", url=reply["url"])
+        self.assertEqual(result["content_incompleteness_indicators"],
+                         ["prompt_input_truncated", "prompt_answer_truncated"])
+
+    def test_the_services_code_decides_what_an_error_means(self):
+        for tool in (self.fetch, self.search):
+            for code, error, _ in SERVICE_ERRORS:
+                with self.subTest(tool=tool.__name__, code=code):
+                    text = tool_error(code)
+                    result = tool(tool_reply("", isError=True, content=[
+                        {"type": "text", "text": text}, {"type": "text", "text": "session_id: ks_synthetic"}]))
+                    self.assertEqual((result["error"], result["message"], result["http_status"]), (error, text, None))
+                    self.assertEqual(result["error_class"], "auth" if code.startswith("public_domain") else "not_read")
+        for name, error in (("error_page_not_found", "keenable_tool_error"),
+                            ("error_invalid_parameter", "keenable_request_rejected"),
+                            ("error_replaced_parameter", "keenable_request_rejected"),
+                            ("error_unknown_parameter", "keenable_request_rejected")):
+            with self.subTest(fixture=name):
+                blocks = [{"type": "text", "text": text} for text in REPLIES[name]]
+                result = self.fetch(tool_reply("", isError=True, content=blocks))
+                self.assertEqual((result["error"], result["message"]), (error, REPLIES[name][0]))
+
+    def test_an_error_code_stands_right_before_the_services_first_suffix(self):
+        for tail in ("Fix: Advice", "Retry after: 30s", "Docs: https://docs.example/", ""):
+            with self.subTest(tail=tail):  # "" leaves only Request:
+                result = self.fetch(tool_reply(tool_error("public_rate_limit_hourly", tail), isError=True))
+                self.assertEqual(result["error"], "keenable_rate_limited")
+        for text in ("Synthetic reason without a code", "Synthetic reason (invalid_parameter)",
+                     "Synthetic reason (invalid_parameter) and more. Fix: Advice",
+                     "Synthetic reason. Fix: Correct it (invalid_parameter) Docs: https://docs.example/", ""):
+            with self.subTest(text=text):
+                self.assertEqual(self.fetch(tool_reply(text, isError=True))["error"], "keenable_tool_error")
+
+    def test_guidance_for_a_refused_site_does_not_claim_the_whole_service_needs_a_key(self):
+        view = plugin._present(self.fetch(tool_reply(tool_error("public_domain_requires_api_key"), isError=True)))
+        self.assertIn("others may still work without one", view["ui_guidance"])
+        self.assertIn("Synthetic reason", view["message"])
+
+    def test_an_http_rate_limit_says_how_long_to_wait(self):
+        limited = {"code": "public_rate_limit_hourly", "retry_after_seconds": 1800}
+        coded = "(429, public_rate_limit_hourly). Not retried automatically. Retry after: 1800s. Vendor said: Quota"
+        for headers, text, expected in (
+                ({"Retry-After": "17"}, "Quota", "(429). Not retried automatically. Retry after: 17s. Vendor said: Quota"),
+                ({}, json.dumps({"message": "Quota", **limited}), coded),
+                ({}, "", "Retry after: not given."),
+                ({}, json.dumps({"error": {"message": ["Quota"], "data": {"code": 7}}}), "(429). "),
+                ({"Retry-After": "9" * 5000}, json.dumps({"message": "Quota" * 900, "code": "c" * 5000}), "(429, ccc")):
+            with self.subTest(expected=expected):
+                result = self.search((429, headers, text))
+                self.assertEqual((result["error"], result["http_status"]), ("keenable_rate_limited", 429))
+                self.assertIn(expected, result["message"])
+                self.assertLess(len(result["message"]), 700)
+        # Outside tools/call the service answers with the JSON-RPC error of the request itself.
+        client.reset_session_cache()
+        peer = MCPTransport()
+        peer.initialize_status = 429
+        peer.initialize_body = {"jsonrpc": "2.0", "id": 1,
+                                "error": {"code": -32000, "message": "Quota", "data": limited}}
+        result = client.search({"query": "Synthetic test"}, transport=peer)
+        self.assertEqual((result["error"], peer.methods), ("keenable_rate_limited", ["initialize"]))
+        self.assertIn(coded, result["message"])
+
+
 KEYLESS = {"status": "ok", "values": {}, "missing": ["KEENABLE_API_KEY"]}
 SAVED = {"status": "ok", "values": {"KEENABLE_API_KEY": "synthetic-key"}, "missing": []}
 LEGS = ["initialize", "notifications/initialized", "tools/call"]
@@ -412,6 +635,27 @@ class KeenableSourceTests(unittest.TestCase):
                 self.assertEqual({(call["url"], call["headers"].get("X-api-key")) for call in peer.calls},
                                  {(client.MCP_URL, key)})
                 self.assertEqual(host.reads, [["KEENABLE_API_KEY"]])
+
+    def test_a_real_search_reply_keeps_its_links(self):
+        peer = MCPTransport()
+        peer.tool_responses = [tool_reply(json.dumps(REPLIES["search"]))]
+        self.assertEqual(self.search(peer), {"status": "ok", "results": [
+            {name: row[name] for name in ("title", "url", "snippet")} for row in REPLIES["search"]["results"]]})
+        self.assertEqual(peer.calls[-1]["payload"]["params"]["arguments"],
+                         {"query": "Synthetic test", "snippet_max_length": 400, "output_format": "json"})
+        peer.tool_responses = [tool_reply(json.dumps(REPLIES["search_empty"]))]
+        self.assertEqual(self.search(peer), {"status": "empty", "results": []})
+
+    def test_a_tool_error_keeps_its_cause_without_an_invented_http_status(self):
+        for code, _, reason_code in SERVICE_ERRORS:
+            with self.subTest(code=code):
+                peer = MCPTransport()
+                peer.tool_responses = [tool_reply(tool_error(code), isError=True)]
+                result = self.search(peer)
+                self.assertRefused(result, reason_code)
+                self.assertNotIn("HTTP", result["error"])
+                self.assertNotIn("Synthetic", result["error"])
+                self.assertEqual(peer.methods, LEGS)
 
     def test_the_manifest_binds_one_fixed_address_and_requires_no_key(self):
         manifest = (ROOT / "skills/keenable/SKILL.md").read_text(encoding="utf-8").split("---", 2)[1]
@@ -602,7 +846,7 @@ class KeenableSourceTests(unittest.TestCase):
     def test_a_reply_shorter_than_it_declares_is_never_parsed(self):
         """urllib hands such a body over as if it were whole. After the query left, its outcome is unknown."""
         whole = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [
-            {"type": "text", "text": "Title: Тест\nURL: https://example.org/\nSnippets: Text"}]}}, ensure_ascii=False)
+            {"type": "text", "text": found({"title": "Тест", "url": "https://example.org/"})}]}}, ensure_ascii=False)
         size = len(whole.encode("utf-8"))
         self.assertGreater(size, len(whole))  # the declared length counts bytes
         peer = MCPTransport()
@@ -629,7 +873,7 @@ class KeenableSourceTests(unittest.TestCase):
         self.assertRefused(self.search(peer), "provider_response_failed")
 
     def test_a_reply_to_another_request_is_not_this_search(self):
-        result = {"content": [{"type": "text", "text": "Title: Good\nURL: https://example.org/a\nSnippets: Text"}]}
+        result = {"content": [{"type": "text", "text": found({"title": "Good", "url": "https://example.org/a"})}]}
         for envelope in ({"jsonrpc": "2.0", "id": 3}, {"jsonrpc": "2.0", "id": "2"}, {"jsonrpc": "2.0", "id": True},
                          {"jsonrpc": "2.0", "id": None}, {"jsonrpc": "2.0"}, {"jsonrpc": "1.0", "id": 2}, {"id": 2}):
             with self.subTest(envelope=envelope):
@@ -658,65 +902,55 @@ class KeenableSourceTests(unittest.TestCase):
                 self.assertEqual(peer.methods.count("tools/call"), 1)
 
     def test_status_follows_the_links_that_can_be_used(self):
-        good = "Title: Good\nURL: https://example.org/a\nSnippets: Text"
-        row = {"title": "Good", "url": "https://example.org/a", "snippet": "Text"}
-        unusable = ["Title: No address", "Title: FTP\nURL: ftp://example.org/a",
-                    f"Title: Cut address\nURL: https://example.org/{'a' * client.FIELD_CHAR_LIMIT}"]
+        good = {"title": "Good", "url": "https://example.org/a", "snippet": "Text"}
+        unusable = [{"title": "No address"}, {"title": "FTP", "url": "ftp://example.org/a"},
+                    {"title": "Cut address", "url": f"https://example.org/{'a' * client.FIELD_CHAR_LIMIT}"}]
+        broken = [{}, {"url": 7}, {"snippet": "Neither address nor title"}, "not a row", None]
 
-        def answer(*blocks):
+        def answer(*rows):
             peer = MCPTransport()
-            peer.tool_responses = [tool_reply("\n\n---\n\n".join(blocks))]
+            peer.tool_responses = [tool_reply(found(*rows))]
             return self.search(peer)
 
-        for block in (*unusable, "no labels here"):
-            with self.subTest(beside_a_good_record=block[:30]):
-                self.assertEqual(answer(good, block), {"status": "partial", "results": [row]})
+        for row in (*unusable, *broken):
+            with self.subTest(beside_a_good_row=str(row)[:40]):
+                self.assertEqual(answer(good, row), {"status": "partial", "results": [good]})
         self.assertEqual(answer(*([good] * (client.MAX_RESULTS + 1))),
-                         {"status": "partial", "results": [row] * client.MAX_RESULTS})
-        # Records without one usable link are a reply this source could not read.
-        for block in unusable:
-            with self.subTest(alone=block[:30]):
-                self.assertRefused(answer(block), "provider_response_failed", status="unparsed")
+                         {"status": "partial", "results": [good] * client.MAX_RESULTS})
+        # Rows without one usable link are a reply this source could not read.
+        for row in (*unusable, *broken):
+            with self.subTest(alone=str(row)[:40]):
+                self.assertRefused(answer(row), "provider_response_failed", status="unparsed")
 
-    def test_built_in_search_keeps_mcp_content_block_boundaries(self):
+    def test_only_the_first_text_block_is_read_and_any_other_makes_the_reply_partial(self):
         first = {"title": "First", "url": "https://example.org/first", "snippet": "First snippet"}
-        second = {"title": "Second", "url": "https://example.org/second", "snippet": "Second snippet"}
-
-        def text(row):
-            return {"type": "text", "text": f"Title: {row['title']}\nURL: {row['url']}\nSnippets: {row['snippet']}"}
-
-        malformed = (
-            {"type": "text", "text": "Title: Broken\nSnippets: No URL"},
+        good = {"type": "text", "text": found(first)}
+        others = (
+            {"type": "text", "text": found({"title": "Second", "url": "https://example.org/second"})},
             {"type": "text", "text": "Provider notice"},
             {"type": "text", "text": ""},
             {"type": "text", "text": {"unexpected": "not text"}},
             {"type": "resource", "resource": {"uri": "https://example.org/note"}},
         )
-        cases = [([text(first), text(second)], "ok", [first, second]),
-                 ([text(first), {"type": "text", "text": "\n\n---\n\n".join(
-                     (text(second)["text"], text(first)["text"]))}], "ok", [first, second, first])]
-        cases += [([text(first), block], "partial", [first]) for block in malformed]
-        for blocks, status, rows in cases:
-            with self.subTest(blocks=blocks):
+        for other in others:
+            with self.subTest(other=other):
                 peer = MCPTransport()
-                peer.tool_responses = [tool_reply("", content=blocks)]
-                self.assertEqual(self.search(peer), {"status": status, "results": rows})
+                peer.tool_responses = [tool_reply("", content=[good, other])]
+                self.assertEqual(self.search(peer), {"status": "partial", "results": [first]})
                 self.assertEqual(peer.methods, LEGS)
+        peer = MCPTransport()
+        peer.tool_responses = [tool_reply("", content=[others[1], good])]
+        self.assertRefused(self.search(peer), "provider_response_failed", status="unparsed")
 
     def test_source_link_eligibility_precedes_result_count_limit(self):
-        rejected = (
-            "Title: No address",
-            "Title: Not HTTP\nURL: ftp://example.org/a",
-            f"Title: Over field limit\nURL: https://example.org/{'a' * client.FIELD_CHAR_LIMIT}",
-        )
+        rejected = ({"title": "No address"}, {"title": "Not HTTP", "url": "ftp://example.org/a"},
+                    {"title": "Over field limit", "url": f"https://example.org/{'a' * client.FIELD_CHAR_LIMIT}"})
         rows = [{"title": title, "url": f"https://example.org/{title}", "snippet": ""}
                 for title in ("First", "Second")]
-        for block in rejected:
-            with self.subTest(record=block.splitlines()[0]):
-                parts = [block] * client.MAX_RESULTS + [f"Title: {row['title']}\nURL: {row['url']}" for row in rows]
-                reply = tool_reply("", content=[{"type": "text", "text": part} for part in parts])
+        for row in rejected:
+            with self.subTest(row=row["title"]):
                 peer = MCPTransport()
-                peer.tool_responses = [reply]
+                peer.tool_responses = [tool_reply(found(*[row] * client.MAX_RESULTS, *rows))]
                 self.assertEqual(self.search(peer), {"status": "partial", "results": rows})
                 self.assertEqual(peer.methods, LEGS)
 
@@ -725,73 +959,56 @@ class KeenableSourceTests(unittest.TestCase):
         last = {"title": "Last", "url": "https://example.org/last", "snippet": ""}
         oversized = "https://example.org/" + "a" * 250  # valid and under the per-field limit
         peer = MCPTransport()
-        peer.tool_responses = [tool_reply("\n\n---\n\n".join((
-            f"URL: {first['url']}\nSnippets: {first['snippet']}", f"URL: {oversized}",
-            f"Title: {last['title']}\nURL: {last['url']}",
-        )))]
+        peer.tool_responses = [tool_reply(found(first, {"url": oversized}, last))]
         with patch.object(client, "RESULTS_TEXT_BUDGET", 500):
             self.assertEqual(self.search(peer), {"status": "partial", "results": [first, last]})
         self.assertEqual(peer.methods, LEGS)
 
-    def test_standalone_tools_retain_their_text_projection(self):
-        first = "Title: First\nURL: https://example.org/first\nSnippets: First snippet"
-        second = "Title: Second\nURL: https://example.org/second\nSnippets: Second snippet"
-        reply = tool_reply("", content=[{"type": "text", "text": part} for part in (first, second)])
-        client.reset_session_cache()
-        peer = MCPTransport()
-        peer.tool_responses = [reply, reply]
-        with patch.object(client, "_urllib_transport", peer), patch.object(plugin, "_api_key", return_value=""):
-            result = json.loads(plugin._tool_search(query="Synthetic test", include_raw=True))
-            page = json.loads(plugin._tool_fetch(url="https://example.org/first"))
-        self.assertTrue(result["ok"])
-        self.assertEqual((result["parse_status"], result["count"], result["raw"]),
-                         ("records", 1, f"{first}\n{second}"))
-        self.assertEqual(result["results"][0]["snippet"], f"First snippet\n{second}")
-        self.assertTrue(page["ok"])
-        self.assertIn(second, page["content"])
-        self.assertEqual(peer.methods, [*LEGS, "tools/call"])
+    def test_only_the_confirmed_empty_list_is_empty(self):
+        empty = {"type": "text", "text": found()}
+        good = {"title": "Good", "url": "https://example.org/", "snippet": "Text"}
 
-    def test_only_the_confirmed_no_match_form_is_empty(self):
-        marker = {"type": "text", "text": "No results found."}
-        good = {"type": "text", "text": "Title: Good\nURL: https://example.org/\nSnippets: Text"}
-
-        def run(content, **metadata):
+        def run(content, reply=(), **metadata):
             peer = MCPTransport()
-            reply = (200, {}, json.dumps({"jsonrpc": "2.0", "id": 2,
-                                         "result": {"content": content, **metadata}}))
-            peer.tool_responses = [reply]
+            response = (200, {}, json.dumps({"jsonrpc": "2.0", "id": 2, **dict(reply),
+                                             "result": {"content": content, **metadata}}))
+            peer.tool_responses = [response]
             result = self.search(peer)
             self.assertEqual(peer.methods, LEGS)
             client.reset_session_cache()
-            peer.tool_responses = [reply]
-            legacy = client.search({"query": "Synthetic test"}, transport=peer)
-            self.assertNotIn("explicit_empty", legacy)
-            return result, legacy
+            peer.tool_responses = [response]
+            return result, client.search({"query": "Synthetic test"}, transport=peer)
 
-        for text in ("No results found", " No results found.\n"):
-            self.assertEqual(run([{**marker, "text": text}], isError=False)[0], {"status": "empty", "results": []})
-        for text in ("Search temporarily unavailable", '{"matches":[]}', "No results found for this attempt."):
-            result, legacy = run([{"type": "text", "text": text}])
-            self.assertRefused(result, "provider_response_failed", status="unparsed")
-            self.assertEqual((legacy["parse_status"], legacy["count"], legacy["raw"]),
-                             ("no_records", 0, text))
-        for content, metadata in (
-            ([marker, {"type": "resource", "resource": {"uri": "https://example.org/"}}], {}),
-            ([marker, {"type": "text", "text": ""}], {}),
-            ([marker], {"structuredContent": {"results": [{}]}}),
-            ([marker], {"isError": 0}),
+        for metadata in ({}, {"isError": False}):
+            result, tool = run([empty], **metadata)
+            self.assertEqual(result, {"status": "empty", "results": []})
+            self.assertEqual((tool["parse_status"], tool["count"], tool["blocks_unrecognized"]), ("no_records", 0, 0))
+            self.assertNotIn("raw", tool)
+        for text in ("No results found.", "Search temporarily unavailable", "[]", '{"matches": []}',
+                     '{"results": null}', '{"results": {}}'):
+            with self.subTest(text=text):
+                result, tool = run([{"type": "text", "text": text}])
+                self.assertRefused(result, "provider_response_failed", status="unparsed")
+                self.assertEqual((tool["parse_status"], tool["count"], tool["raw"]), ("unparsed", 0, text))
+        for content, reply, metadata in (
+            ([empty, {"type": "resource", "resource": {"uri": "https://example.org/"}}], {}, {}),
+            ([empty, {"type": "text", "text": ""}], {}, {}),
+            ([empty], {}, {"structuredContent": {"results": [{}]}}),
+            ([empty], {}, {"isError": 0}),
+            ([empty], {"error": "Synthetic notice"}, {}),
         ):
-            with self.subTest(content=content, metadata=metadata):
-                self.assertRefused(run(content, **metadata)[0], "provider_response_failed", status="unparsed")
-        self.assertRefused(run([marker], isError=True)[0], "provider_response_failed")
-        self.assertEqual(run([good], structuredContent={"other": "still a readable record"})[0],
-                         {"status": "ok", "results": [
-                             {"title": "Good", "url": "https://example.org/", "snippet": "Text"}]})
+            with self.subTest(content=content, reply=reply, metadata=metadata):
+                result, tool = run(content, reply, **metadata)
+                self.assertRefused(result, "provider_response_failed", status="unparsed")
+                self.assertEqual((tool["parse_status"], tool["raw"]), ("unparsed", empty["text"]))
+        self.assertRefused(run([empty], isError=True)[0], "provider_response_failed")
+        self.assertEqual(run([{"type": "text", "text": found(good)}], structuredContent={"other": "beside a row"})[0],
+                         {"status": "ok", "results": [good]})
 
     def test_source_reports_a_clipped_snippet_and_omits_remote_error_text(self):
         peer = MCPTransport()
-        peer.tool_responses = [tool_reply("Title: Example\nURL: https://example.org/\nSnippets: "
-                                          + "x" * (client.SNIPPET_CHAR_LIMIT + 1))]
+        peer.tool_responses = [tool_reply(found({"title": "Example", "url": "https://example.org/",
+                                                 "snippet": "x" * (client.SNIPPET_CHAR_LIMIT + 1)}))]
         result = self.search(peer)
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["results"][0]["url"], "https://example.org/")

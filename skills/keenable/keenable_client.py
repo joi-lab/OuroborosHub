@@ -9,8 +9,9 @@ Protocol, probed live against ``POST https://api.keenable.ai/mcp``:
   2. ``notifications/initialized`` -> 202, empty body
   3. ``tools/call``                -> 200, ``result.content[0].text``
 
-The observed vendor responses carry text blocks, so search results are parsed
-here; a structured-only response is not claimed to be supported. A tool-level failure arrives as HTTP 200 with
+Both tools ask for ``output_format: "json"``: the first text block then holds one
+JSON object, and only that block is parsed. A structured-only response is not
+claimed to be supported. A tool-level failure arrives as HTTP 200 with
 ``result.isError = true``. An expired session arrives as HTTP 404 with JSON-RPC
 ``-32001``; when a session ID was sent, we re-initialize and retry once, unless
 the caller allows no second send (``resend=False``).
@@ -53,13 +54,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
 MCP_URL = "https://api.keenable.ai/mcp"
 PROTOCOL_VERSION = "2025-06-18"
 CLIENT_NAME = "ouroboros-keenable-skill"
-CLIENT_VERSION = "0.5.0"
+CLIENT_VERSION = "0.5.1"
 
 #: Per-request vendor timeout. Named on purpose: the 600s outer tool timeout is far
 #: too coarse, and a route handler must not hold the event loop for minutes.
@@ -136,7 +137,12 @@ RAW_KEYS_OVERHEAD = 140
 #: whose ``url`` was clipped to a prefix is a BROKEN LINK the operator cannot
 #: tell apart from a working one. Sized as a minimally useful url + title.
 MIN_VIABLE_RECORD_CHARS = 160
-MAX_EXTRA_FIELDS = 8
+#: Bounds for the service's own warnings: each message is a sentence or two.
+MAX_SERVICE_WARNINGS = 4
+WARNING_MESSAGE_LIMIT = 300
+#: Bounds for the names of the fields that arrived when a page reply has no text.
+MAX_NAMED_FIELDS = 12
+FIELD_NAME_LIMIT = 40
 #: Bound for a failure envelope's ``message``. Vendor-controlled text reaches it --
 #: ``_call_once`` builds ``keenable_tool_error`` from the vendor's own tool output and
 #: ``_request`` builds protocol errors from JSON-RPC messages -- so without this an
@@ -172,10 +178,13 @@ SHORT_BODY_CHARS = 500
 #: hand-copied literal in two files would drift the moment the bound changes.
 SHORT_BODY_INDICATOR = f"body_under_{SHORT_BODY_CHARS}_chars"
 REDIRECT_INDICATOR = "served_url_differs_from_request"
+#: A live read was asked for, it failed, and the service returned an older indexed copy.
+STALE_INDICATOR = "older_copy_after_failed_live_read"
+#: Service warnings that say a prompt answer covers less than the page or stops early.
+PROMPT_INDICATORS = ("prompt_input_truncated", "prompt_answer_truncated")
 
 VENDOR_LIMITS = (
-    "Keenable: 1000 requests/hour per IP without a key, 10 requests/second; "
-    "the vendor sends no Retry-After or X-RateLimit headers."
+    "Keenable counts keyless limits per IP address and may change them; a limit error says how long to wait."
 )
 
 #: Error classes. ``not_read`` is the load-bearing one: the request produced NO
@@ -185,6 +194,7 @@ VENDOR_LIMITS = (
 #: "this is not evidence of absence" is provable.
 ERROR_CLASSES: Dict[str, str] = {
     "keenable_tool_error": "not_read",
+    "keenable_request_rejected": "not_read",
     "keenable_timeout": "not_read",
     "keenable_server_error": "not_read",
     "keenable_rate_limited": "not_read",
@@ -195,6 +205,20 @@ ERROR_CLASSES: Dict[str, str] = {
     "keenable_auth_invalid_key": "auth",
     "keenable_auth_required": "auth",
 }
+
+#: The service's codes that mean more than "this content could not be retrieved".
+#: Any other code, and an error without one, stays ``keenable_tool_error``.
+_SERVICE_CODES: Dict[str, str] = {
+    **dict.fromkeys(("invalid_parameter", "unknown_parameter", "missing_parameter", "invalid_request",
+                     "unknown_tool"), "keenable_request_rejected"),
+    **dict.fromkeys(("rate_limit_per_second", "public_rate_limit_per_second", "public_rate_limit_hourly",
+                     "public_rate_limit_domain", "keyless_monthly_budget_exhausted"), "keenable_rate_limited"),
+    "public_domain_requires_api_key": "keenable_auth_required",  # this one site needs a key, not the whole service
+}
+#: What the service appends to an error message, in its order; the code stands in
+#: parentheses right before the first of them.
+_ERROR_SUFFIX = re.compile(r"\s(?:Fix|Retry after|Docs|Request):")
+_ERROR_CODE = re.compile(r"\(([a-z][a-z0-9_]*)\)$")
 
 #: (url, body, headers, timeout) -> (status, lowercased_headers, text)
 Transport = Callable[[str, bytes, Dict[str, str], float], Tuple[int, Dict[str, str], str]]
@@ -230,10 +254,6 @@ _AFTER_FILTERS = ("published_after", "acquired_after")
 #: extractor fell through on a structured document (reproduced on dblp .xml).
 _TAG_LIKE = re.compile(r"<[A-Za-z][A-Za-z0-9:_.-]*(?:\s[^<>]{0,400})?/?>")
 _ABSOLUTE_LINK = re.compile(r"https?://")
-#: A vendor record block always carries ``Label: value`` lines. Used ONLY to tell
-#: "record-shaped but unparseable" from "not record-shaped at all"; it matches no
-#: specific words, so there is no keyword table to go stale.
-_LABELLED_LINE = re.compile(r"^\s*[A-Za-z][A-Za-z ._-]{0,40}:", re.MULTILINE)
 
 _LOCK = threading.Lock()
 _SESSION: Dict[str, Optional[str]] = {"id": None, "key_fp": None, "protocol_version": None}
@@ -429,7 +449,9 @@ def _decode_body(text: str, status: int) -> Dict[str, Any]:
     raise KeenableError("keenable_protocol_error", "response body was neither JSON nor an SSE data frame", status)
 
 
-def _raise_for_status(status: int, text: str, has_key: bool, session_id: Optional[str] = None) -> None:
+def _raise_for_status(
+    status: int, text: str, has_key: bool, session_id: Optional[str] = None, retry_after: str = "",
+) -> None:
     if 200 <= status < 300:
         return
     detail = (text or "").strip()[:400]
@@ -450,9 +472,17 @@ def _raise_for_status(status: int, text: str, has_key: bool, session_id: Optiona
     if status == 404 and session_id:
         raise KeenableError("keenable_session_lost", f"MCP session not found (404): {detail}", status, session_id)
     if status == 429:
+        # Outside tools/call the code and the wait sit in the JSON-RPC error's ``data``.
+        body = _json_object(text)
+        error = body.get("error") if isinstance(body.get("error"), dict) else body
+        data = error.get("data") if isinstance(error.get("data"), dict) else error
+        code = f", {data['code'][:FIELD_NAME_LIMIT]}" if isinstance(data.get("code"), str) else ""
+        wait = str(retry_after or data.get("retry_after_seconds") or "not given")[:FIELD_NAME_LIMIT]
         raise KeenableError(
             "keenable_rate_limited",
-            "Keenable rate limit hit (429). Not retried automatically. " + VENDOR_LIMITS,
+            f"Keenable rate limit hit (429{code}). Not retried automatically. "
+            f"Retry after: {wait}{'s' if wait.isdecimal() else ''}. "
+            f"Vendor said: {_text(error.get('message'))[:400] or detail}",
             status,
         )
     if status >= 500:
@@ -522,7 +552,8 @@ def _request(
     except (OSError, http.client.HTTPException) as exc:
         raise KeenableError("keenable_transport_error", f"could not reach Keenable: {exc}") from exc
 
-    _raise_for_status(status, text, bool(key), session_id)
+    reply_headers = _lower_headers(response_headers)
+    _raise_for_status(status, text, bool(key), session_id, reply_headers.get("retry-after", ""))
     decoded = _decode_body(text, status)
     error = decoded.get("error")
     if isinstance(error, dict):
@@ -531,7 +562,7 @@ def _request(
         if code == -32001 and session_id:
             raise KeenableError("keenable_session_lost", f"MCP session not found: {message}", status, session_id)
         raise KeenableError("keenable_protocol_error", f"JSON-RPC error {code}: {message}", status)
-    decoded["_headers"] = _lower_headers(response_headers)
+    decoded["_headers"] = reply_headers
     return decoded
 
 
@@ -610,6 +641,31 @@ def _ensure_session(
     return session_id, version
 
 
+class Reply(NamedTuple):
+    """A successful tools/call result."""
+
+    data: Dict[str, Any]  # the JSON object in the first text block; {} when it holds none
+    raw: str  # the text blocks as sent, for inspection only: blocks are never joined to be parsed
+    blocks: int  # MCP content blocks, readable or not
+    bare: bool  # one block and no sign beside it that an empty list is not the whole answer
+
+
+def _tool_error(text: str) -> KeenableError:
+    """The service's error text, typed by its own code when it names one."""
+    suffix = _ERROR_SUFFIX.search(text)
+    code = _ERROR_CODE.search(text[:suffix.start()].rstrip()) if suffix else None
+    return KeenableError(_SERVICE_CODES.get(code[1] if code else "", "keenable_tool_error"),
+                         text or "Keenable reported a tool error")
+
+
+def _json_object(text: str) -> Dict[str, Any]:
+    try:
+        decoded = json.loads(text)
+    except (ValueError, RecursionError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
 def _call_once(
     name: str,
     arguments: Dict[str, Any],
@@ -617,7 +673,7 @@ def _call_once(
     transport: Transport,
     deadline: Optional[float] = None,
     match_reply: bool = False,
-) -> Tuple[str, bool, Optional[List[str]]]:
+) -> Reply:
     session_id, version = _ensure_session(key, transport, deadline)
     decoded = _request(
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -634,53 +690,24 @@ def _call_once(
     result = decoded.get("result")
     if not isinstance(result, dict):
         raise KeenableError("keenable_protocol_error", "tools/call returned no result object")
-    content = result.get("content")
-    parts = _text_parts(content, typed_only=match_reply)
-    text = "\n".join(part for part in parts if part).strip()
+    content = result.get("content") if isinstance(result.get("content"), list) else []
+    texts = [block["text"] for block in content
+             if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)]
+    first = texts[0].strip() if texts else ""
     if result.get("isError"):
-        raise KeenableError("keenable_tool_error", text or "Keenable reported a tool error")
-    if not text:
+        raise _tool_error(first)
+    raw = "\n".join(text for text in texts if text).strip()
+    if not raw:
         raise KeenableError("keenable_protocol_error", "tools/call returned no text content")
-    # A notice without labelled records is not a confirmed miss. Check the original
-    # content blocks: the joined text alone cannot tell whether a block was ignored.
-    explicit_empty = (
-        match_reply and isinstance(content, list) and len(content) == 1
-        and "structuredContent" not in result and "error" not in decoded
-        and result.get("isError", False) is False
-        and text in {"No results found", "No results found."}
-    )
-    return text, explicit_empty, parts if match_reply else None
-
-
-def _text_parts(content: Any, *, typed_only: bool) -> List[str]:
-    if not isinstance(content, list):
-        return []
-    if typed_only:
-        # Keep one slot per MCP content block, including any unreadable block.
-        return [
-            block["text"] if isinstance(block, dict) and block.get("type") == "text"
-            and isinstance(block.get("text"), str) else ""
-            for block in content
-        ]
-    return [
-        str(block.get("text") or "")
-        for block in content
-        if isinstance(block, dict) and block.get("type") == "text"
-    ]
+    bare = (len(content) == 1 and result.get("isError", False) is False
+            and "structuredContent" not in result and "error" not in decoded)
+    return Reply(_json_object(first), raw, len(content), bare)
 
 
 def call_tool(
     name: str, arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None, *,
     resend: bool = True, match_reply: bool = False,
-) -> str:
-    """Return the vendor tool's text; see ``_call_tool`` for session and reply matching."""
-    return _call_tool(name, arguments, key, transport, resend=resend, match_reply=match_reply)[0]
-
-
-def _call_tool(
-    name: str, arguments: Dict[str, Any], key: str, transport: Optional[Transport], *,
-    resend: bool, match_reply: bool,
-) -> Tuple[str, bool, Optional[List[str]]]:
+) -> Reply:
     """Call one vendor tool, re-initializing the session at most once.
 
     ONE deadline covers the whole operation -- the first attempt, the session
@@ -694,8 +721,7 @@ def _call_tool(
     next separate call re-initializes.
 
     ``match_reply=True`` accepts a result only from a reply that names JSON-RPC 2.0 and
-    this request's id; anything else is a ``keenable_protocol_error``. A matched
-    reply also carries the content boundaries for built-in search.
+    this request's id; anything else is a ``keenable_protocol_error``.
     """
     active = transport or _urllib_transport
     deadline = time.monotonic() + OPERATION_BUDGET_SEC
@@ -872,33 +898,34 @@ def measure_content(text: str, effective_cap: int) -> Dict[str, Any]:
     }
 
 
-def observed_service(text: str) -> Dict[str, Any]:
-    """The page the vendor says it ACTUALLY served, read from its own header lines.
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
 
-    Every fetch response opens with ``Title: ...`` and ``URL: ...`` written by the
-    vendor. That echoed URL is the single most valuable fact in the whole envelope
-    and v0.2.0 threw it away: when a site answers a bot challenge, the vendor
-    happily extracts the CHALLENGE page and reports success. Live 2026-08-03,
-    ``openreview.net/forum?id=Q8AtlPAbFn`` came back as
-    ``openreview.net/challenge?redirect=...`` with ``ok: true`` and an empty
-    indicator list -- a researcher reading that concludes the paper does not exist.
 
-    Parsing is deliberately forgiving and fails SAFE: if the vendor ever stops
-    emitting the header, both values are empty, the comparison below returns
-    ``None`` (unknown), and no indicator fires. A format change can therefore cost
-    us a signal, never invent one.
-    """
-    title = url = ""
-    for line in (text or "").splitlines()[:4]:
-        head, separator, value = line.partition(":")
-        if not separator:
-            continue
-        label = head.strip().lower()
-        if label == "title" and not title:
-            title = value.strip()
-        elif label == "url" and not url:
-            url = value.strip()
-    return {"served_title": title, "served_url": url}
+def _day(value: Any) -> str:
+    """``YYYY-MM-DD`` of an ISO timestamp, "" when the service gave none."""
+    date = _iso_date(value)
+    return date.isoformat() if date else ""
+
+
+def _service_warnings(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """What the service says about its own answer: ``warning`` (a string) and ``warnings`` (a list)."""
+    listed = data.get("warnings")
+    found = [{"code": "", "message": _text(data.get("warning"))}]
+    found += [{"code": _text(entry.get("code")), "message": _text(entry.get("message"))}
+              for entry in (listed if isinstance(listed, list) else []) if isinstance(entry, dict)]
+    return [entry for entry in found if entry["code"] or entry["message"]]
+
+
+def _add_service_warnings(payload: Dict[str, Any], warnings: List[Dict[str, Any]]) -> None:
+    if not warnings:
+        return
+    kept = payload["service_warnings"] = warnings[:MAX_SERVICE_WARNINGS]
+    for entry in kept:
+        _bound_field(entry, "code", FIELD_NAME_LIMIT)
+        _bound_field(entry, "message", WARNING_MESSAGE_LIMIT)
+    if len(warnings) > len(kept):
+        payload["service_warnings_omitted"] = len(warnings) - len(kept)
 
 
 def _url_identity(url: Any) -> str:
@@ -935,8 +962,10 @@ def served_url_matches_request(served_url: Any, requested_url: Any) -> Optional[
     return served == requested
 
 
-def incompleteness_indicators(measured: Dict[str, Any], extraction_mode: str) -> List[str]:
-    """Indicators derived ONLY from facts about our own bytes.
+def incompleteness_indicators(
+    measured: Dict[str, Any], extraction_mode: str, truncated: Optional[bool] = None,
+) -> List[str]:
+    """Indicators derived from facts about our own bytes and the service's own ``truncated``.
 
     An EMPTY list means "no indicator found" -- never "the content is complete".
     There is deliberately no boolean counterpart: a ``False`` on the completeness
@@ -952,15 +981,17 @@ def incompleteness_indicators(measured: Dict[str, Any], extraction_mode: str) ->
 
     Body-shape indicators stay behind that guard: an extraction answer is DESIGNED
     to be short and prose-shaped, so measuring it against full-page expectations
-    produces pure false positives.
+    produces pure false positives. ``truncated`` is no such guess, so it counts in
+    both modes, and the length decides only when the service did not send it.
     """
     found: List[str] = []
     if measured.get("served_url_matches_request") is False:
         found.append(REDIRECT_INDICATOR)
-    if extraction_mode != "full_page":
-        return found
-    if measured.get("equals_effective_cap"):
+    full_page = extraction_mode == "full_page"
+    if truncated or (truncated is None and full_page and measured.get("equals_effective_cap")):
         found.append("at_effective_cap")
+    if not full_page:
+        return found
     if measured.get("tag_like_token_count"):
         found.append("markup_like_tokens_present")
     if int(measured.get("content_chars") or 0) < SHORT_BODY_CHARS:
@@ -968,79 +999,35 @@ def incompleteness_indicators(measured: Dict[str, Any], extraction_mode: str) ->
     return found
 
 
-def parse_search_text(text: str, *, content_parts: Optional[List[str]] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Vendor text blob -> records plus parse ACCOUNTING.
-
-    Returns (records, accounting). Accounting exists because a single good record
-    used to be enough for ``parsed: true`` while every other block was silently
-    discarded -- one usable result hiding arbitrary loss, the same false-negative
-    shape as a truncated page.
+def read_records(reply: Reply) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Search reply -> usable records plus parse ACCOUNTING, so one good row never hides the loss of another.
 
     ``parse_status``:
-      ``records``    every block became a usable record
-      ``partial``    at least one usable record AND at least one discarded block
-      ``no_records`` text carries no ``Label: value`` lines at all, so it was
-                     never record-shaped (the vendor's "No results found" reply
-                     lands here -- a legitimate empty answer, NOT a parse failure)
-      ``unparsed``   record-shaped text that yielded no usable record
+      ``records``    every row is usable and the reply is exactly one text block
+      ``partial``    usable rows beside a broken row or another block
+      ``no_records`` the service's confirmed empty list, with nothing beside it
+      ``unparsed``   anything else, including an empty list beside another block
     """
-    # A single text item can contain several vendor records. Another MCP item
-    # always starts fresh, including when the previous item ended in a snippet.
-    blocks = []
-    for part in [text or ""] if content_parts is None else content_parts:
-        records_in_part = [block.strip() for block in part.split("\n\n---\n\n") if block.strip()]
-        if records_in_part:
-            blocks.extend(records_in_part)
-        elif content_parts is not None:
-            blocks.append("")  # count a wholly unreadable MCP item as one discarded block
-    records = [_parse_record(block) for block in blocks]
+    rows = reply.data.get("results")
+    listed = isinstance(rows, list)
+    records = [{
+        "title": _text(row.get("title")), "url": _text(row.get("url")),
+        "published": _day(row.get("published_at")), "acquired": _day(row.get("acquired_at")),
+        "snippet": _text(row.get("snippet")),
+    } for row in (rows if listed else []) if isinstance(row, dict)]
     usable = [record for record in records if record["url"] or record["title"]]
-
-    if usable and len(usable) == len(blocks):
-        status = "records"
-    elif usable:
-        status = "partial"
-    elif _LABELLED_LINE.search(text or ""):
-        status = "unparsed"
+    # The block that holds the list counts as its rows; any other block counts as one.
+    total = len(rows) + reply.blocks - 1 if listed else reply.blocks
+    if usable:
+        status = "records" if len(usable) == total else "partial"
     else:
-        status = "no_records"
+        status = "no_records" if listed and not rows and reply.bare else "unparsed"
     return usable, {
         "parse_status": status,
-        "blocks_total": len(blocks),
+        "blocks_total": total,
         "records_recognized": len(usable),
-        "blocks_unrecognized": max(0, len(blocks) - len(usable)),
+        "blocks_unrecognized": total - len(usable),
     }
-
-
-def _parse_record(block: str) -> Dict[str, Any]:
-    record: Dict[str, Any] = {
-        "title": "", "url": "", "published": "", "acquired": "", "snippet": "", "extra": {},
-    }
-    snippet_lines: List[str] = []
-    in_snippet = False
-    known = {"title", "url", "published", "acquired"}
-    for line in block.splitlines():
-        if in_snippet:
-            snippet_lines.append(line)
-            continue
-        stripped = line.strip()
-        if not stripped:
-            continue
-        head, separator, value = stripped.partition(":")
-        label = head.strip().lower()
-        value = value.strip()
-        if separator and label == "snippets":
-            in_snippet = True
-            if value:
-                snippet_lines.append(value)
-        elif separator and label in known:
-            record[label] = value
-        elif separator and label and " " not in label:
-            record["extra"][label] = value
-        else:
-            snippet_lines.append(line)
-    record["snippet"] = "\n".join(snippet_lines).strip()
-    return record
 
 
 def _iso_date(value: Any) -> Optional[datetime.date]:
@@ -1282,13 +1269,8 @@ def _bound_records(
 
     ``RESULTS_TEXT_BUDGET`` is enforced before EVERY field write, not once per
     record: checking it only at record start let a record that began just under
-    the ceiling add four more fields plus eight extra pairs on top of it, so the
-    aggregate was an approximation rather than a contract.
-
-    Extra keys are never truncated. A key longer than ``FIELD_CHAR_LIMIT`` is
-    DROPPED and counted, because clipping keys made two long keys sharing a
-    prefix collide and silently overwrite each other in this dict -- data loss
-    beyond truncation. Dropping removes that class instead of reporting it.
+    the ceiling add its other fields on top of it, so the aggregate was an
+    approximation rather than a contract.
     """
     kept: List[Dict[str, Any]] = []
     used = 0
@@ -1316,37 +1298,6 @@ def _bound_records(
             ("snippet", SNIPPET_CHAR_LIMIT),
         ):
             used += _bound_field(bounded, field, min(field_limit, RESULTS_TEXT_BUDGET - used))
-        extra = bounded.get("extra")
-        if isinstance(extra, dict) and extra:
-            bounded_extra: Dict[str, str] = {}
-            clipped_values: List[str] = []
-            keys_dropped = 0
-            budget_dropped = 0
-            for raw_key, raw_value in list(extra.items())[:MAX_EXTRA_FIELDS]:
-                key_text = str(raw_key)
-                budget_left = RESULTS_TEXT_BUDGET - used
-                if len(key_text) > FIELD_CHAR_LIMIT:
-                    keys_dropped += 1
-                    continue
-                if len(key_text) >= budget_left:
-                    budget_dropped += 1
-                    continue
-                value_text, value_clipped, value_total = clip(
-                    str(raw_value), min(FIELD_CHAR_LIMIT, budget_left - len(key_text))
-                )
-                bounded_extra[key_text] = value_text
-                used += len(key_text) + len(value_text)
-                if value_clipped:
-                    clipped_values.append(f"{key_text}:{value_total}")
-            bounded["extra"] = bounded_extra
-            if clipped_values:
-                bounded["extra_truncated"] = clipped_values
-            if keys_dropped:
-                bounded["extra_keys_dropped"] = keys_dropped
-            if budget_dropped:
-                bounded["extra_budget_dropped"] = budget_dropped
-            if len(extra) > MAX_EXTRA_FIELDS:
-                bounded["extra_omitted"] = len(extra) - MAX_EXTRA_FIELDS
         kept.append(bounded)
     return kept, max(0, len(records) - len(kept))
 
@@ -1379,12 +1330,12 @@ def search(
         vendor_args["query"] = arguments["query"]  # validated above; source v1 forwards the original text
     vendor_args.setdefault("snippet_max_length", DEFAULT_SNIPPET_MAX_LENGTH)
     try:
-        text, explicit_empty, content_parts = _call_tool("search_web_pages", vendor_args, key, transport,
-                                                        resend=resend, match_reply=match_reply)
+        reply = call_tool("search_web_pages", {**vendor_args, "output_format": "json"}, key, transport,
+                          resend=resend, match_reply=match_reply)
     except KeenableError as exc:
         return exc.to_dict("search_web_pages", auth)
 
-    records, accounting = parse_search_text(text, content_parts=content_parts)
+    records, accounting = read_records(reply)
     kept, omitted = _bound_records(records, accept_link=accept_link)
     # `filters_requested`, not `filters`: these are the arguments WE sent. The
     # vendor's enforcement of them is a separate, observed question below.
@@ -1433,20 +1384,18 @@ def search(
         "vendor_limits": VENDOR_LIMITS,
     }
     payload.update(accounting)
-    if explicit_empty:
-        payload["explicit_empty"] = True  # internal, matched search only; never a standalone envelope field
+    _add_service_warnings(payload, _service_warnings(reply.data))
     _bound_echo(payload, "query")
-    # Raw vendor text accompanies anything short of a clean full parse, so
-    # discarded blocks stay inspectable instead of vanishing behind one good
-    # record.
-    if include_raw or accounting["parse_status"] != "records":
+    # Raw vendor text accompanies a reply that was not read whole, so discarded
+    # rows and blocks stay inspectable instead of vanishing behind one good record.
+    if include_raw or accounting["parse_status"] in ("partial", "unparsed"):
         # Raw text takes whatever the SERIALIZED envelope still has room for, rather
         # than a fixed slice on top of everything else. Measured against the actual
         # payload, so it accounts for keys, syntax and every disclosure field.
         used = len(json.dumps(payload, ensure_ascii=False))
         allowance = max(0, ENVELOPE_CHAR_BUDGET - used - RAW_KEYS_OVERHEAD)
         effective = min(RAW_TEXT_LIMIT, allowance)
-        raw, truncated, total = clip(text, effective)
+        raw, truncated, total = clip(reply.raw, effective)
         payload.update({
             "raw": raw,
             "raw_truncated": truncated,
@@ -1491,22 +1440,49 @@ def fetch(
         ).to_dict("fetch_page_content", auth)
 
     cap = resolve_max_chars(vendor_args.get("max_chars"), content_char_limit)
-    vendor_args["max_chars"] = cap["max_chars_effective"]
+    live = bool(vendor_args.get("live", False))
+    # The service's own argument names. Without ``live`` no age is sent: 0 forces a live read.
+    request: Dict[str, Any] = {
+        "urls": [vendor_args["url"]], "max_chars": cap["max_chars_effective"], "output_format": "json",
+    }
+    if prompt:
+        request["prompt"] = prompt
+    if live:
+        request["max_age_hours"] = 0
     try:
-        text = call_tool("fetch_page_content", vendor_args, key, transport)
+        page = call_tool("fetch_page_content", request, key, transport).data
+        if not isinstance(page.get("content"), str):
+            names = ", ".join(clip(name, FIELD_NAME_LIMIT)[0] for name in list(page)[:MAX_NAMED_FIELDS])
+            more = f" and {len(page) - MAX_NAMED_FIELDS} more" if len(page) > MAX_NAMED_FIELDS else ""
+            raise KeenableError(
+                "keenable_protocol_error",
+                "Keenable's page reply has no text field `content`, so no page was read. "
+                + (f"Fields received: {names}{more}" if page else "The reply is not a JSON object with fields"),
+            )
     except KeenableError as exc:
         return exc.to_dict("fetch_page_content", auth)
 
-    content, truncated_by_skill, total = clip(text, content_char_limit)
+    content, truncated_by_skill, total = clip(page["content"], content_char_limit)
     extraction_mode = "prompt_extraction" if prompt else "full_page"
-    # Read from the UNCLIPPED vendor text: the header lines sit at the very start,
-    # so clipping cannot remove them, but reading the original keeps that
-    # independent of our own bound.
-    served = observed_service(text)
+    # The page the vendor says it ACTUALLY served. When a site answers a bot
+    # challenge, the vendor may extract the CHALLENGE page and report success, and
+    # this address is the only sign of it. A missing field stays "" (unknown).
+    served = {"served_title": _text(page.get("title")), "served_url": _text(page.get("url"))}
+    published = _day(page.get("published_at"))
+    if published:
+        served["published"] = published
     measured = measure_content(content, cap["max_chars_effective"])
     measured["served_url_matches_request"] = served_url_matches_request(
-        served.get("served_url"), vendor_args.get("url")
+        served["served_url"], vendor_args.get("url")
     )
+    truncated = page.get("truncated") if isinstance(page.get("truncated"), bool) else None
+    indicators = incompleteness_indicators(measured, extraction_mode, truncated)
+    # ``stale`` answers a live request only: true means the fresh read failed.
+    stale = page.get("stale") if live and isinstance(page.get("stale"), bool) else None
+    if stale:
+        indicators.append(STALE_INDICATOR)
+    warnings = _service_warnings(page)
+    indicators += [code for code in PROMPT_INDICATORS if any(entry["code"] == code for entry in warnings)]
     payload: Dict[str, Any] = {
         "ok": True,
         "tool": "fetch_page_content",
@@ -1518,20 +1494,24 @@ def fetch(
         # comparison lives in measured.served_url_matches_request; both are kept so
         # the caller can see the two urls rather than trust our verdict about them.
         "served": served,
-        # The vendor supplies no snapshot date, so a cached answer's age is
-        # genuinely unknown and is reported as such rather than omitted.
-        "cache": {"live": bool(vendor_args.get("live", False)), "snapshot_date": None},
+        # ``live`` is what the reply confirms, not what was asked: None means a live
+        # read was asked for and the vendor did not say whether it happened. The
+        # vendor supplies no snapshot date, so an indexed copy's age stays unknown.
+        "cache": {"live": (None if stale is None else not stale) if live else False, "snapshot_date": None},
         "content": content,
         "content_truncated_by_skill": truncated_by_skill,
         "content_chars_total": total,
         "skill_content_char_limit": content_char_limit,
         "measured": measured,
-        "content_incompleteness_indicators": incompleteness_indicators(measured, extraction_mode),
+        "content_incompleteness_indicators": indicators,
         "vendor_content_complete": None,
         "untrusted_external_data": True,
         "vendor_limits": VENDOR_LIMITS,
     }
     payload.update(cap)
+    # The vendor's count of the whole page text, or of the whole answer to ``prompt``. None: it sent none.
+    payload["total_chars"] = page.get("total_chars") if type(page.get("total_chars")) is int else None
+    _add_service_warnings(payload, warnings)
     # Bounded AFTER the redirect comparison, which ran on the full values above, so a
     # size bound can never change the verdict it reports.
     _bound_echo(payload, "url")

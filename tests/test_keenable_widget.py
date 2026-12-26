@@ -6,6 +6,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,9 +14,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from skills.keenable import keenable_client as client
 from skills.keenable import plugin
 
 
+ROOT = Path(__file__).resolve().parents[1]
 SEARCH = {
     "ok": True,
     "query": "Primary sources",
@@ -26,7 +29,7 @@ SEARCH = {
     "filters_requested": {},
     "filter_observations": {},
     "index_freshness": {"newest_acquired_observed": "2026-10-04"},
-    "raw": "Title: Example source\nURL: https://example.org/source",
+    "raw": '{"results": [{"title": "Example source", "url": "https://example.org/source"}]}',
 }
 PAGE = {
     "ok": True,
@@ -92,6 +95,50 @@ class PluginAPI:
 
     def on_unload(self, callback):
         self.unload = callback
+
+
+#: Runs the shipped widget on a small stand-in page and prints [class, text] of every node of its output.
+WIDGET_PAGE = r"""
+const fs = require('node:fs');
+const state = JSON.parse(fs.readFileSync(0, 'utf8'));
+class Element {
+    constructor(tag) {
+        Object.assign(this, { tag, nodes: [], dataset: {}, value: '', className: '' });
+        this.classList = { add: () => {} };
+    }
+    get textContent() { return this.text ?? this.nodes.map(node => node.textContent).join(''); }
+    set textContent(text) { this.nodes = []; this.text = String(text); }
+    append(...nodes) { this.nodes.push(...nodes); }
+    replaceChildren(...nodes) { this.nodes = nodes; }
+    setAttribute() {}
+    addEventListener() {}
+    querySelectorAll() { return []; }
+}
+const root = new Element('div');
+global.document = { head: new Element('head'), getElementById: () => root, createElement: tag => new Element(tag) };
+global.window = { OuroborosWidget: { fetch: async path => ({ ok: true, status: 200,
+    json: async () => path.endsWith('/state') ? state : { ok: true, css: '' } }) } };
+eval(fs.readFileSync(process.argv[1], 'utf8'));
+const flatten = node => [node, ...node.nodes.flatMap(flatten)];
+setImmediate(() => console.log(JSON.stringify(flatten(root).map(node => [node.className, node.textContent]))));
+"""
+
+
+def shown(slot, result, **request):
+    """What the widget shows for one saved result: the texts of its nodes, by class."""
+    request = {"url": PAGE["url"], "query": "Primary sources", **request}
+    state = {"draft": {"view": "read", "url": PAGE["url"]}, "results": {slot: {"request": request, "result": result}}}
+    nodes = json.loads(subprocess.check_output(["node", "-e", WIDGET_PAGE, str(ROOT / "skills/keenable/widget.js")],
+                                               input=json.dumps(state), text=True, encoding="utf-8", timeout=20))
+    return {name: [text for node, text in nodes if node == name] for name, _ in nodes}
+
+
+def page_reply(**fields):
+    """The client's envelope for one page reply, as the fetch route saves it. ``live`` and ``prompt`` are arguments."""
+    arguments = {name: fields.pop(name) for name in ("live", "prompt") if name in fields}
+    reply = client.Reply({"url": PAGE["url"], "content": "x" * 600, **fields}, "", 1, True)
+    with patch.object(client, "call_tool", return_value=reply):
+        return plugin._present(client.fetch({"url": PAGE["url"], **arguments}))
 
 
 def body(response):
@@ -360,6 +407,55 @@ class KeenableWidgetTests(unittest.TestCase):
                 self.assertIsInstance(response["ui_notes"], list)
                 slot = "search" if route == "search" else "page"
                 self.assertEqual(self.state()["results"][slot]["result"], response)
+
+    def test_the_freshness_label_follows_the_reply(self):
+        asked = "Live read requested, not confirmed by Keenable"
+        # A result of 0.5.0 has no total_chars, and its cache.live only repeats the request.
+        saved = {**PAGE, "cache": {"live": True, "snapshot_date": None}}
+        for label, result, live in (
+                ("Live fetch", page_reply(live=True, stale=False), True),
+                ("Older indexed copy, the live read failed", page_reply(live=True, stale=True), True),
+                (asked, page_reply(live=True), True), (asked, saved, True),
+                ("Fresh copy not requested, age unknown", page_reply(live=False), False),
+                ("Fresh copy not requested, age unknown", PAGE, False)):
+            with self.subTest(label=label, saved_by_050="total_chars" not in result):
+                view = shown("page", result, live=live)
+                self.assertIn(f"{label} · returned Markdown text", view["kb-meta"])
+                self.assertEqual(view["kb-document"], [result["content"]])
+
+    def test_the_answer_card_says_how_fresh_its_page_was(self):
+        question = "What does the source say?"
+        asked = "Live read requested, not confirmed by Keenable"
+        saved = {**PAGE, "extraction_mode": "prompt_extraction", "cache": {"live": True, "snapshot_date": None}}
+        for case, label, result, live in (
+                ("cache.live true", "Live fetch", page_reply(prompt=question, live=True, stale=False), True),
+                ("cache.live null", asked, page_reply(prompt=question, live=True), True),
+                ("cache.live false", "Fresh copy not requested, age unknown", page_reply(prompt=question), False),
+                ("older copy", "Older indexed copy, the live read failed",
+                 page_reply(prompt=question, live=True, stale=True), True),
+                ("saved by 0.5.0", asked, saved, True)):
+            with self.subTest(case):
+                view = shown("answer", result, live=live, prompt=question)
+                lines = view["kb-meta"]
+                self.assertEqual(lines[lines.index(question):][:2], [question, label])
+                self.assertEqual(view["kb-document"], [result["content"]])
+
+    def test_the_widget_shows_the_services_remarks(self):
+        warning = {"code": "prompt_input_truncated", "path": "/prompt", "message": "Synthetic: read a part <b>only</b>."}
+        answer = page_reply(prompt="Why?", truncated=True, warnings=[warning])
+        [notes] = shown("answer", answer, prompt="Why?")["kb-notes kb-stack"]
+        self.assertIn(f"Keenable: {warning['message']}", notes)
+        self.assertIn("Raise the page text limit", notes)
+        found = {**SEARCH, "service_warnings": [{"code": "", "message": "Synthetic search remark"}]}
+        self.assertEqual(shown("search", self.search(found))["kb-notes kb-stack"], ["Keenable: Synthetic search remark"])
+
+    def test_a_failure_shows_the_services_words_beside_the_advice(self):
+        words = "Error: this site needs a key (public_domain_requires_api_key) Fix: Wait <b>30s</b>"
+        for slot, error in (("search", "keenable_rate_limited"), ("page", "keenable_auth_required")):
+            with self.subTest(slot=slot):
+                view = shown(slot, plugin._present({**FAILURE, "error": error, "message": words}))
+                self.assertIn(plugin._ERROR_GUIDANCE[error], view["kb-copy"])
+                self.assertEqual(view["kb-meta kb-source"], [words])
 
     def test_draft_write_is_atomic_and_failed_replace_preserves_prior_file(self):
         first = {"query": "Saved before failure", "view": "search"}

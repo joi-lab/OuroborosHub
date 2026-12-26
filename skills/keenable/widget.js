@@ -14,8 +14,7 @@
         .kb:not(.kb-kit) button,.kb:not(.kb-kit) input,.kb:not(.kb-kit) select { font:inherit; }
         .kb button { cursor:pointer; }
         .kb button:disabled { cursor:wait; }
-        .kb input,.kb select { min-width:0; max-width:100%; width:100%; }
-        .kb input[type=checkbox] { width:auto; }
+        .kb input:not([type=checkbox]),.kb select { min-width:0; max-width:100%; width:100%; }
         .kb h2,.kb h3,.kb p { margin:0; }
         .kb h2 { font-size:var(--type-section,16px); line-height:var(--line-title,1.3); color:var(--text-primary,CanvasText); font-weight:600; }
         .kb h3 { font-size:var(--type-body,14px); color:var(--text-primary,CanvasText); font-weight:600; }
@@ -461,9 +460,12 @@
                 'p',
                 result.ui_guidance || result.message || 'The request failed.',
                 'kb-copy'
-            ),
-            button('Retry', retry)
+            )
         );
+        // The bounded message says which field is wrong or how long to wait.
+        if (result.ui_guidance && result.message)
+            box.append(create('p', result.message, 'kb-meta kb-source'));
+        box.append(button('Retry', retry));
         if (result.ui_state_warning)
             box.append(create('p', result.ui_state_warning, 'kb-meta'));
         parent.append(box);
@@ -730,6 +732,21 @@
             );
         }
     }
+    // What the reply confirms about freshness, not what was requested. A result
+    // saved by 0.5.0 has no total_chars, and its cache.live repeats the request.
+    function freshness(result) {
+        const confirmed = 'total_chars' in result;
+        if (result.cache?.live && confirmed) return 'Live fetch';
+        if (
+            result.content_incompleteness_indicators?.includes(
+                'older_copy_after_failed_live_read'
+            )
+        )
+            return 'Older indexed copy, the live read failed';
+        return result.cache?.live || result.cache?.live === null
+            ? 'Live read requested, not confirmed by Keenable'
+            : 'Fresh copy not requested, age unknown';
+    }
     function renderDocument(parent, slot, answer) {
         if (!slot) return;
         const result = slot.result;
@@ -746,16 +763,13 @@
         );
         parent.append(heading);
         if (answer) parent.append(create('p', slot.request.prompt, 'kb-meta'));
-        else
-            parent.append(
-                create(
-                    'p',
-                    slot.request.live
-                        ? 'Live fetch · returned Markdown text'
-                        : 'Indexed copy, age unknown · returned Markdown text',
-                    'kb-meta'
-                )
-            );
+        parent.append(
+            create(
+                'p',
+                freshness(result) + (answer ? '' : ' · returned Markdown text'),
+                'kb-meta'
+            )
+        );
         renderNotes(parent, result);
         const content = create(
             'div',

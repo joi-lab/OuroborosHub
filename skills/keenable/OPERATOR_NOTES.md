@@ -17,7 +17,8 @@ code before any request. Correcting credentials is an owner action.
 Current vendor limits are documented at
 [Rate limits](https://docs.keenable.ai/rate-limits): public calls share a per-IP
 hourly/per-second pool, authenticated calls use their organization's limits.
-The skill does not estimate remaining quota or automatically repeat a 429.
+A limit arrives as HTTP 429 or as a tool error; the message carries the wait. The
+skill does not estimate remaining quota or automatically repeat a limited request.
 Queries, URLs and extraction instructions leave the machine for Keenable.
 
 ## Transport and session state
@@ -80,11 +81,14 @@ invariants are unchanged: missing content is not a negative research finding;
 are different; requested filters and observed metadata are different. Redirects,
 short bodies and low link counts are observations that need interpretation.
 
-The text parser remains intentionally vendor-specific. The current endpoint's
-normal and empty text replies were exercised. Full streaming-event correlation,
-structuredContent-only replies and a future JSON output format are not newly
-implemented or claimed. The skill does not send the vendor's unrelated
-`session_id` grouping argument.
+Both tools ask for `output_format: json` and read the JSON object in the first text
+block. Only a `results` list or a string `content` is required; unknown fields are
+ignored. A page reply without `content` fails with the names of the fields that
+came, so the next rename shows at once. A tool error is typed by the code in the
+parentheses before the first of `Fix:`, `Retry after:`, `Docs:` and `Request:`.
+Full streaming-event correlation and structuredContent-only replies are not
+implemented. The skill does not send the vendor's unrelated `session_id` grouping
+argument.
 
 ## Source for the built-in web search
 
@@ -125,16 +129,13 @@ the widget stay available as before.
   ends the search as `provider_outcome_unknown`. The next search opens a new
   session, or uses the one another call has opened meanwhile.
 - **Reply.** A result counts only in a reply that names JSON-RPC 2.0 and the
-  request's id. A successful reply with a single text block saying
-  `No results found` (with or without a full stop) and no structured content
-  is `empty`. Other notices and records without a complete HTTP(S) link are
-  `unparsed`. Another
-  reply, a tool error and any other HTTP status are `provider_response_failed`.
-  A reply cut off without a declared length cannot be told from a malformed one
-  and is `provider_response_failed` as well.
-
-The separate `search_web_pages` tool keeps these notices as `raw` with its
-unchanged `no_records` parser status.
+  request's id. An empty `results` list in a single text block, with no structured
+  content or error beside it, is `empty`. Any other reply without a complete
+  HTTP(S) link is `unparsed`. A tool error is `rate_limited` or, for a site that
+  needs a key, `not_configured`; any other one, another reply and any other HTTP
+  status are `provider_response_failed`. So is a reply cut off without a declared
+  length, which cannot be told from a malformed one. The separate
+  `search_web_pages` tool keeps an unread reply as `raw`.
 
 A search sends at most three requests, or one with a cached negotiation, within
 the bounds described under Transport and session state. The settings read comes
@@ -177,16 +178,16 @@ shell; older missing optional bridge features use the documented basic fallback.
 From the Hub root, use the repository's ordinary unittest discovery and catalog
 validator. `tests/test_keenable_transport.py` covers real stateless initialization,
 stateful sessions, cache/reset, malformed responses, errors, the shared budget and
-the search source. It also invokes the existing `verify_envelope_bounds.py`,
-so its 45 checks are no longer just a manual script. Test fakes return valid
+the search source. It also runs `verify_envelope_bounds.py`. Test fakes return valid
 InitializeResults; production validation is never weakened to accommodate an
 incomplete fake. The search-source cases run the shipped `direct_transport` and
 replace only the HTTPS exchange, so the opener, the redirect handler and the
 handling of a reply's status, length and body are the shipped ones.
 
-Widget tests cover route/state ownership and the module contract. Visual checks
-must run the actual host frame/bridge with the candidate, in light/dark and narrow
-cards, including Search → Read → Ask → Back, keyboard use, failures and remount.
+Widget tests cover route/state ownership, the module contract and, under Node, the
+freshness label and failure text. Visual checks must run the actual host
+frame/bridge with the candidate, in light/dark and narrow cards, including
+Search → Read → Ask → Back, keyboard use, failures and remount.
 Test fixtures and evidence belong outside the installed skill payload.
 
 A live keyless search/fetch checks the final client against the provider. A
