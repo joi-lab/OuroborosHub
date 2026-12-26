@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/460add1930f778f6e92a45808351dcd91ba028da",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/9d21e9a1fb4a9412205b48d9acb1a519dc6a416b",
   "schema_version": 1,
   "skills": [
     {
@@ -2981,39 +2981,39 @@
       "files": [
         {
           "path": "OPERATOR_NOTES.md",
-          "sha256": "64962ce441f8634c0aeee4dcbf78352672c6ee6bef7ee5def844b9ad1676d435",
-          "size": 12090
+          "sha256": "9a6896e1e6ca6a0574501199747b288f7491749117a71df5023f28fd27f99b7a",
+          "size": 12908
         },
         {
           "path": "SKILL.md",
-          "sha256": "1b2b2b728057c984a07b14f95bfd98501fe0236db15164f3b4f450e5e81eb98c",
-          "size": 14589
+          "sha256": "0007140d045a7c4ef348199b64f247dfc36040d6102000bf6785e673ec3288b8",
+          "size": 15579
         },
         {
           "path": "keenable_client.py",
-          "sha256": "3d10239c5b075b9319c664a126b527a3abbcff1a6742d3e238cbc5873a4a13e5",
-          "size": 73032
+          "sha256": "66f38c403d5fcd2885b5b22fa851ab296ce117c673c60d425d2e287890d7d71c",
+          "size": 74392
         },
         {
           "path": "plugin.py",
-          "sha256": "55ed5c19036134e9bc22c4ac5ac1fc299a2740bce579c6d408f7eeb483bbe65a",
-          "size": 25282
+          "sha256": "5b0392c649055f4f95f832192e5f55641aeff58bab60cbfa1ee6d7775042b7c1",
+          "size": 26682
         },
         {
           "path": "verify_envelope_bounds.py",
-          "sha256": "7653c5b2f3fa794a086c38e715d41407f469ba4bb884823d88107be1941ebaa5",
-          "size": 17925
+          "sha256": "9a1feea017c013d7297d097ae27df32edaf9fc8f9b6ad696ada3fd6215f248a4",
+          "size": 20251
         },
         {
           "path": "widget.js",
-          "sha256": "bef972cb1267e65aa4979832eb29ba0cc6c08a244077a4eae1880c4c126900e9",
-          "size": 37137
+          "sha256": "7f62086458cde8eb411a176f4ae8c012ff7c04a86698eec029d859ae34f1ffc4",
+          "size": 38118
         }
       ],
       "name": "keenable",
       "slug": "keenable",
       "type": "extension",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "when_to_use": "Focused fact checks, finding primary sources, documentation lookup, reading a known URL, site/date-filtered retrieval, or supplying sources for Ouroboros's own research. Use live fetch for current pages and a focused extraction question for a section beyond the excerpt. Choose a broader research workflow when the task needs many searches and a synthesized report."
     },
     {
